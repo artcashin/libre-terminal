@@ -724,6 +724,16 @@ def collect(subj, feed_ids, queries=True):
     return out, used
 
 
+def read_link(publisher, url):
+    """One-line markdown link to the article (the newsfeed contract's body); '' without an http(s) url.
+    Brackets in the label and parentheses or spaces in the url are escaped so the link cannot break."""
+    url = str(url or "").strip()
+    if not re.match(r"https?://", url, re.I):
+        return ""
+    label = re.sub(r"[\[\]\\]", "", str(publisher or "").strip()) or "source"
+    return f"[Read at {label}]({url.replace(' ', '%20').replace('(', '%28').replace(')', '%29')})"
+
+
 def rank(subj, items, mode="top", hours=48, now=None, limit=20, require_market=True):
     """Filter to the subject, cluster duplicate stories, score and order. Returns rows for the news card."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -801,8 +811,11 @@ def rank(subj, items, mode="top", hours=48, now=None, limit=20, require_market=T
             score -= 2
         it = k["it"]
         n = len(c["pubs"])
+        src = it["publisher"] + (f" +{n - 1}" if n > 1 else "")
+        # author and body are the OpenBB newsfeed contract's fields (publisher, and something to open) for third-party clients
         rows.append({"title": it["title"], "url": it.get("url") or "", "date": c["first"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                     "source": it["publisher"] + (f" +{n - 1}" if n > 1 else ""), "tag": k["label"] or ("Official" if k["tier"] == 1 else ""),
+                     "source": src, "author": src, "body": read_link(it["publisher"], it.get("url")),
+                     "tag": k["label"] or ("Official" if k["tier"] == 1 else ""),
                      "excerpt": ("Also: " + ", ".join(c["pubs"][1:6])) if n > 1 else "", "tier": k["tier"], "score": round(score, 2), "sources_n": n, "feed": it.get("feed") or "",
                      "_opinion": k["opinion"]})
     if mode == "monitor":

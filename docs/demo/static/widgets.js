@@ -1156,7 +1156,8 @@
       var box = el("div", { class: "md" + (def.widgetId === "x_snapshot" ? " snap" : "") });
       box.innerHTML = T.md(text);   // T.md escapes all input and emits only whitelisted tags
       body.appendChild(box);
-      stamp(d && d.period_ending ? "period ending " + d.period_ending : "");
+      var pe = (d && d.period_ending) || (lastJson && lastJson.period_ending);   // dataKey "content" hands over the text alone
+      stamp(pe ? "period ending " + pe : "");
     }
     function renderNews(d) {
       var rows = T.normalizeRows(d);
@@ -1178,6 +1179,8 @@
         var ex = T.plain(r.excerpt || r.summary || r.text || "");
         if (ex) it.appendChild(el("div", { class: "e" }, ex));
         var full = r.body || r.content;
+        // a body that is only a link to the article (x_news fills it for contract clients) adds nothing to "open ↗": the title opens the article
+        if (full && url && /^\s*\[[^\]]*\]\([^)\s]*\)\s*$/.test(full)) full = null;
         t.addEventListener("click", function () {
           if (!full) { if (url) window.open(url, "_blank", "noopener"); return; }
           if (bodyBox) { bodyBox.remove(); bodyBox = null; return; }

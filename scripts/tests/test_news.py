@@ -87,6 +87,12 @@ r0 = rows[0]
 check(r0["source"] == "Bloomberg +1" and r0["sources_n"] == 2 and r0["excerpt"] == "Also: Reuters", "two feeds, one line with a source count")
 check(abs(r0["score"] - (2.0 + 1.2 * 2.5 + 1.5 * math.log2(2) + 3.0)) < 0.01 and r0["score"] == 9.5, "score = tier 2 + 1.2 x 2.5 + 1.5 x log2(2) + 3 x e^0 = 9.5")
 check(r0["date"] == "2026-11-19T12:00:00Z" and r0["tag"] == "", "first report time, no label")
+# OpenBB newsfeed contract (title, date, author, excerpt, body): author = source, body = link to the lead article (issue #5)
+check(r0["author"] == "Bloomberg +1" and r0["body"] == "[Read at Bloomberg](https://x/Fed%20rais)" and r0["url"] == "https://x/Fed rais",
+      "contract fields: author is the source line, body links the lead article (space escaped), url kept")
+check(news.read_link("Les Échos [FR]", "https://e.fr/a_(b)") == "[Read at Les Échos FR](https://e.fr/a_%28b%29)", "read_link: brackets dropped, parens escaped")
+check(news.read_link("X", "") == "" and news.read_link("X", "javascript:alert(1)") == "" and news.read_link("", "http://a.b/c") == "[Read at source](http://a.b/c)",
+      "read_link: no url or non-http -> empty body; no publisher -> 'source'")
 
 mon = news.rank(mkt, [it("Stocks edge higher", "CNBC", 2, 3), it("Treasury yields climb", "WSJ", 2, 1), it("ECB holds rates", "ECB", 1, 2, "ecb")],
                 mode="monitor", hours=24, now=NOW)
@@ -180,4 +186,7 @@ check("news" in composite.ROUTES and composite.static_sources("news"), "route an
 _ws = xwidgets.widgets()
 w = [x for x in (_ws.values() if isinstance(_ws, dict) else _ws) if x["widgetId"] == "x_news"]
 check(len(w) == 1 and w[0]["type"] == "newsfeed" and w[0]["data"]["dataKey"] == "results", "x_news widget: newsfeed reading results")
+_md = {x["widgetId"]: x["data"]["dataKey"] for x in (_ws.values() if isinstance(_ws, dict) else _ws) if x["type"] == "markdown"}
+check(_md == {"x_snapshot": "content", "x_earnings": "content", "x_data_status": "content", "x_bond_pricer": "content"},
+      "every markdown view declares dataKey 'content' (where its envelope holds the text; issue #5)")
 done("test_news")

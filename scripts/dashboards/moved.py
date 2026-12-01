@@ -48,14 +48,10 @@ MOVED_UIDS = {
             "global-supply-geopolitics-8": "global-supply-geopolitics-7",
             "global-supply-geopolitics-9": "global-supply-geopolitics-8",
         },
-        "d:eq-company": {  # Analyst consensus replaced in place by Extended EPS consensus (estimates-5); Segments -> Financials; EPS history -> Estimates
-            "dividends-events-2": "estimates-3",
+        "d:eq-company": {  # Analyst consensus replaced in place by Extended EPS consensus (estimates-5); Segments -> Financials; Reported EPS history moved into More estimates library
+            "dividends-events-2": None,
             "dividends-events-3": "dividends-events-2",
-            "estimates-3": "estimates-4",
-            "estimates-4": "estimates-5",
             "estimates-5": None,
-            "estimates-6": "estimates-7",
-            "estimates-7": "estimates-8",
             "segments-kpis-0": "financials-3",
         },
         "d:eq-nordic": {

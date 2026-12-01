@@ -192,13 +192,12 @@ DASHBOARDS = [
         # guides for), how the consensus is moving, the record of surprises, what analysts did since; everything else in one library
         T("Estimates", rows=[
             [X("earnings", 18, 22, title="Earnings: expected vs reported"), X("earnings_release", 22, 22, title="Earnings release (SEC 8-K, exhibit 99.1)")],
-            # the record of surprises beside the reported EPS it is measured against (moved from Dividends & Events, layout review 1.2)
-            [X("earnings_history", 20, 16, title="EPS surprise history"), W("equity/fundamental/historical_eps", 20, 16)],
+            [X("earnings_history", 40, 16, title="EPS surprise history")],
             [X("consensus", 20, 16, title="Consensus and revisions"), W("equity/estimates/price_target", 20, 16, title="Analyst actions", **ANALYST_ACTIONS)],
             [X("consensus", 20, 14, source="nasdaq", title="Extended EPS consensus (4FY / 5Q)",
-               cols=["period", "eps", "eps_low", "eps_high", "eps_n", "eps_growth", "up_30d", "down_30d"]),
+               cols=["period", "eps", "eps_low", "eps_high", "eps_n", "eps_growth", "up_30d", "down_30d", "note"]),
              W("yfinance/estimates/eps_revisions", 20, 14, title="EPS estimate revisions: analysts raising vs cutting (7 and 30 days)")],
-            [LIB("More estimates", ["rest:yfinance/estimates/*", "rest:equity/estimates/*"], w=40, h=12)]]),
+            [LIB("More estimates", ["rest:yfinance/estimates/*", "rest:equity/estimates/*", "equity/fundamental/historical_eps"], w=40, h=12)]]),
         T("Ownership & Insiders", auto=["yfinance/ownership/major", "yfinance/ownership/institutional", "yfinance/ownership/mutual_fund", "equity/ownership/insider_trading",
                                          "equity/ownership/share_statistics", "yfinance/ownership/*", "equity/ownership/institutional", "equity/ownership/major_holders", "sec/beneficial_ownership",
                                          "equity/fundamental/management", "equity/fundamental/management_compensation", "sec/executive_compensation", "sec/management_profiles",

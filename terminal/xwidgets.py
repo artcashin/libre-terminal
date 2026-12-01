@@ -73,7 +73,8 @@ def _w(wid, name, desc, typ, endpoint, params, sub, source, w=20, h=14, cols=Non
     d = {
         "name": name, "description": desc, "category": "Markets", "subCategory": sub, "type": typ, "widgetId": wid,
         "params": params, "endpoint": endpoint, "runButton": False, "gridData": {"w": w, "h": h}, "source": source,
-        "data": {"dataKey": "results" if typ == "table" else "", "table": {"showAll": True}}, "refetchInterval": refetch,
+        # markdown views return the text in the envelope's "content"; dataKey says so to every client that follows widgets.json
+        "data": {"dataKey": {"table": "results", "markdown": "content"}.get(typ, ""), "table": {"showAll": True}}, "refetchInterval": refetch,
     }
     if cols:
         d["data"]["table"]["columnsDefs"] = cols
@@ -184,33 +185,42 @@ def widgets():
            "Estimates", YAHOO, w=20, h=16, refetch=900000,
            cols=[_col("date", "Reported", "text", "Report date. Click to open that report in the scorecard and its release.", pinned="left", **CLICK_REPORT),
                  _col("eps_est", "Consensus", tip="EPS consensus before the report.", decimalPlaces=2),
-                 _col("eps_actual", "Reported", tip="Reported EPS, on the consensus' (adjusted) basis.", decimalPlaces=2),
+                 _col("eps_actual", "Reported", tip="Reported EPS on Yahoo's headline basis (GAAP or Non-GAAP, per ticker; see the card footer), "
+                      "the basis of the consensus beside it.", decimalPlaces=2),
                  _pct("surprise", "Surprise", "Reported minus consensus, in percent of the consensus.", heat=False),
                  _pct("move_2d", "Price move", "Share price from the close before the report day to the close of the first session after it "
                       "(one window for reports before the open and after the close).", heat=False)]),
         _w("x_consensus", "Consensus and revisions", "Analysts' consensus by period. Yahoo Finance (default, any listing): this and the next quarter and fiscal "
            "year, EPS (mean, range, analysts, growth), revenue, and how the EPS consensus has moved over 7, 30 and 90 days with the number of upward and "
-           "downward revisions. Nasdaq / Zacks (U.S. listings): EPS for up to 5 quarters and 4 fiscal years, with upward and downward revisions over 4 weeks.",
+           "downward revisions; each period named by the month it ends, with its accounting basis (GAAP or Non-GAAP), a stale current quarter flagged, "
+           "and U.S. listings checked against Nasdaq / Zacks. Nasdaq / Zacks (U.S. listings): adjusted EPS in USD for up to 5 quarters and 4 fiscal years, "
+           "with upward and downward revisions over 4 weeks.",
            "table", "/x/consensus",
            [_p("symbol", "Symbol", "AAPL", "Yahoo Finance ticker."),
             {"paramName": "source", "label": "Source", "value": "yahoo", "type": "text", "optional": True, "show": False,
              "options": [{"label": "Yahoo (2Q/2FY)", "value": "yahoo"}, {"label": "Nasdaq (5Q/4FY)", "value": "nasdaq"}]}],
            "Estimates", YAHOO, w=20, h=12, refetch=900000, dynamicSource=True, sourceParam=CONSENSUS_SOURCES, strip=[{"param": "source", "kind": "param"}],
-           cols=[_col("period", "Period", "text", "Yahoo's periods: the current quarter is the next one to be reported (on a report day, until Yahoo posts "
-                      "the results, the quarter being reported). Nasdaq's: fiscal quarters (Q) and fiscal years (FY) by the month they end.", pinned="left"),
-                 _col("eps", "EPS", tip="Consensus EPS (mean).", decimalPlaces=2), _col("eps_n", "Analysts", tip="Analysts in the EPS consensus.", decimalPlaces=0),
+           cols=[_col("period", "Period", "text", "Fiscal quarter (Q) or fiscal year (FY) by the month it ends. Yahoo adds its own key (0q current "
+                      "quarter, +1q, 0y, +1y); '· stale' marks a current quarter Yahoo has not yet rolled past its report. Nasdaq: fiscal quarters "
+                      "and years as Zacks lists them.", pinned="left"),
+                 _col("eps", "EPS", tip="Consensus EPS (mean). Yahoo: GAAP or Non-GAAP per row (see Basis); Nasdaq: Zacks adjusted EPS in USD.", decimalPlaces=2),
+                 _col("eps_n", "Analysts", tip="Analysts in the EPS consensus (blank when the source does not say; fewer than 3 flagged as thin).", decimalPlaces=0),
                  _pct("eps_growth", "EPS y/y", "Consensus EPS against the same period a year earlier.", heat=False),
                  _pct("eps_chg_30d", "EPS 30d", "Change of the EPS consensus over 30 days.", heat=False),
                  _pct("eps_chg_90d", "EPS 90d", "Change of the EPS consensus over 90 days.", heat=False),
-                 _col("up_30d", "Up 30d", tip="Analysts who raised their EPS estimate in the last 30 days.", decimalPlaces=0),
-                 _col("down_30d", "Down 30d", tip="Analysts who cut their EPS estimate in the last 30 days.", decimalPlaces=0),
+                 _col("up_30d", "Up 30d", tip="Analysts who raised their EPS estimate in the last 30 days (Nasdaq: 4 weeks). 0 is none; blank is not published.", decimalPlaces=0),
+                 _col("down_30d", "Down 30d", tip="Analysts who cut their EPS estimate in the last 30 days (Nasdaq: 4 weeks). 0 is none; blank is not published.", decimalPlaces=0),
                  _col("rev", "Revenue", tip="Consensus revenue (mean).", scale=1e9, scaleUnit="B", decimalPlaces=1),
                  _pct("rev_growth", "Revenue y/y", "Consensus revenue against the same period a year earlier.", heat=False),
                  _col("eps_low", "EPS low", hide=True, decimalPlaces=2), _col("eps_high", "EPS high", hide=True, decimalPlaces=2),
                  _pct("eps_chg_7d", "EPS 7d", "Change of the EPS consensus over 7 days.", heat=False) | {"hide": True},
                  _col("up_7d", "Up 7d", hide=True, decimalPlaces=0), _col("down_7d", "Down 7d", hide=True, decimalPlaces=0),
                  _col("rev_low", "Revenue low", hide=True, scale=1e9, scaleUnit="B", decimalPlaces=1),
-                 _col("rev_high", "Revenue high", hide=True, scale=1e9, scaleUnit="B", decimalPlaces=1), _col("rev_n", "Revenue analysts", hide=True, decimalPlaces=0)]),
+                 _col("rev_high", "Revenue high", hide=True, scale=1e9, scaleUnit="B", decimalPlaces=1), _col("rev_n", "Revenue analysts", hide=True, decimalPlaces=0),
+                 _col("basis", "Basis", "text", "EPS accounting basis of the row: GAAP or Non-GAAP (Yahoo), Zacks adj. (Nasdaq). Blank when the source does not say.", hide=True),
+                 _col("end_date", "Period end", "dateString", "Last day of the period, as Yahoo gives it.", hide=True),
+                 _col("note", "Note", "text", "Stale or skipped periods, mixed bases, EPS trend mismatch, thin coverage, and gaps against the other source.",
+                      hide=True, showIfAny=True)]),
         _w("x_board", "Market Board", "Quote board for a market: last price, daily change, returns over five horizons, a 3-month sparkline and the 52-week range. Pick a ready-made board or type your own tickers.",
            "table", "/x/board",
            [_p("preset", "Board", "us_equity", "Which market to show.", options=BOARD_OPTIONS),

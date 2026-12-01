@@ -825,6 +825,141 @@ def install_yfinance_recommendations_months(applied: list):
     applied.append("Yahoo recommendations periods formatted as readable months (e.g. Nov 2026)")
 
 
+YAHOO_ESTIMATE_MODULES = "earningsTrend,earningsTrendGaap,earningsTrendNonGaap,earningsHistory"
+
+
+def _yahoo_raw_value(v):
+    """Yahoo quoteSummary value ({"raw": x, "fmt": ...} even with formatted=false, or a bare number) as a finite float, or None."""
+    if isinstance(v, dict):
+        v = v.get("raw")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
+
+
+def _yahoo_ymd(v):
+    """A YYYY-MM-DD date from Yahoo: "2026-09-30", {"fmt": "2026-09-30"}, {"raw": epoch} or a bare epoch (UTC); else None."""
+    import datetime as dt
+    import re
+
+    if isinstance(v, dict):
+        v = v.get("fmt") if isinstance(v.get("fmt"), str) else v.get("raw")
+    if isinstance(v, str):
+        s = v.strip()[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            return None
+        try:
+            return dt.date.fromisoformat(s).isoformat()
+        except ValueError:
+            return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(float(v), dt.timezone.utc).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _eps_methodology(v):
+    s = str(v or "").strip().lower().replace("-", "").replace("_", "")
+    return "gaap" if s == "gaap" else "nongaap" if s in ("nongaap", "normalized") else None
+
+
+def extract_yahoo_earnings_estimates(symbol: str, payload: dict) -> list[dict]:
+    """Rows of Yahoo's EPS estimates (0q, +1q, 0y, +1y) from one quoteSummary answer with the modules earningsTrend,
+    earningsTrendGaap, earningsTrendNonGaap and earningsHistory: the fields of YFinanceEarningsEstimatesData, plus
+    end_date (the period's last day), default_methodology (Yahoo's basis for the ticker), methodology (the basis this
+    row is really on: Yahoo's default module falls back to the other basis when its own is empty, TTWO 0q Non-GAAP while
+    its default is GAAP; Toyota all GAAP while its default is Non-GAAP) and last_reported_quarter (the latest quarter
+    with a reported EPS). Pure: no network."""
+    res = payload if isinstance(payload, dict) else {}
+    if isinstance(res.get("quoteSummary"), dict):
+        res = ((res["quoteSummary"].get("result") or [None])[0]) or {}
+    if not isinstance(res, dict):
+        return []
+    trend = res.get("earningsTrend") if isinstance(res.get("earningsTrend"), dict) else {}
+    items = [x for x in trend.get("trend") or [] if isinstance(x, dict) and str(x.get("period") or "") in ("0q", "+1q", "0y", "+1y")]
+    default = _eps_methodology(trend.get("defaultMethodology"))
+
+    def means(module):
+        part = res.get(module) if isinstance(res.get(module), dict) else {}
+        return {str(x.get("period")): _yahoo_raw_value((x.get("earningsEstimate") or {}).get("avg"))
+                for x in part.get("trend") or [] if isinstance(x, dict) and isinstance(x.get("earningsEstimate") or {}, dict)}
+    by_basis = {"gaap": means("earningsTrendGaap"), "nongaap": means("earningsTrendNonGaap")}
+    hist = res.get("earningsHistory") if isinstance(res.get("earningsHistory"), dict) else {}
+    done = [d for h in hist.get("history") or [] if isinstance(h, dict) and _yahoo_raw_value(h.get("epsActual")) is not None
+            and (d := _yahoo_ymd(h.get("quarter")))]
+    last_q = max(done) if done else None
+    currency = next((str(e["earningsCurrency"]) for x in items if isinstance(e := x.get("earningsEstimate"), dict)
+                     and isinstance(e.get("earningsCurrency"), str) and e["earningsCurrency"].strip()), None)
+    rows = []
+    for x in items:
+        e = x.get("earningsEstimate") if isinstance(x.get("earningsEstimate"), dict) else {}
+        period = str(x.get("period") or "")
+        mean = _yahoo_raw_value(e.get("avg"))
+        hits = [b for b in ("gaap", "nongaap") if mean is not None and by_basis[b].get(period) is not None and abs(by_basis[b][period] - mean) <= 1e-5]
+        meth = (default if default in hits else None) if len(hits) == 2 else hits[0] if hits else None
+        if meth is None and mean is not None and not hits and by_basis["gaap"].get(period) is None and by_basis["nongaap"].get(period) is None:
+            meth = default
+        row_ccy = e.get("earningsCurrency") if isinstance(e.get("earningsCurrency"), str) and e["earningsCurrency"].strip() else currency
+        n = _yahoo_raw_value(e.get("numberOfAnalysts"))
+        rows.append({"symbol": symbol, "period": period, "mean": mean, "low": _yahoo_raw_value(e.get("low")), "high": _yahoo_raw_value(e.get("high")),
+                     "number_of_analysts": int(round(n)) if n is not None and n >= 0 else None, "year_ago_eps": _yahoo_raw_value(e.get("yearAgoEps")),
+                     "growth": _yahoo_raw_value(e.get("growth")), "currency": row_ccy, "end_date": _yahoo_ymd(x.get("endDate")),
+                     "default_methodology": default, "methodology": meth, "last_reported_quarter": last_q})
+    return rows
+
+
+def install_yfinance_estimates_meta(applied: list):
+    """Yahoo EPS estimates with their period end, accounting basis (per row and Yahoo's default) and the latest reported
+    quarter, from one quoteSummary request per symbol; the original fetcher answers for a symbol this one cannot read."""
+    import asyncio
+    import functools
+    import urllib.parse
+
+    try:
+        from openbb_core.provider.utils.errors import EmptyDataError
+        from openbb_yfinance.models import earnings_estimates as yfe
+    except ImportError:
+        return
+    fetcher = yfe.YFinanceEarningsEstimatesFetcher
+    orig = fetcher.aextract_data
+    if getattr(orig, "_terminal_est_meta", False):
+        return
+
+    def _fetch(sym):
+        import yfinance as yf
+        return yf.Ticker(sym)._data.get_raw_json(
+            f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{urllib.parse.quote(sym)}",
+            params={"modules": YAHOO_ESTIMATE_MODULES, "corsDomain": "finance.yahoo.com", "formatted": "false", "symbol": sym}, timeout=20)
+
+    @functools.wraps(orig)
+    async def aextract_data(query, credentials=None, **kwargs):
+        symbols = [s.strip() for s in str(getattr(query, "symbol", "") or "").split(",") if s.strip()]
+
+        async def one(sym):
+            try:
+                rows = extract_yahoo_earnings_estimates(sym, await asyncio.to_thread(_fetch, sym))
+            except Exception:  # noqa: BLE001  (network, throttling, odd JSON: the original fetcher answers)
+                rows = []
+            if any(r.get("mean") is not None for r in rows):
+                return rows
+            try:
+                return await orig(yfe.YFinanceEarningsEstimatesQueryParams(symbol=sym), credentials, **kwargs) or []
+            except Exception:  # noqa: BLE001
+                return []
+        results = [r for rows in await asyncio.gather(*(one(s) for s in symbols)) for r in rows]
+        if not results:
+            raise EmptyDataError("No earnings estimates were found for the given symbol(s).")
+        return results
+
+    aextract_data._terminal_est_meta = True
+    fetcher.aextract_data = staticmethod(aextract_data)
+    fetcher.extract_data = staticmethod(aextract_data)
+    applied.append("Yahoo EPS estimates carry period end, GAAP/Non-GAAP basis and latest reported quarter")
+
+
 def holdings_in_fund_currency(rows: list, fund_currency) -> list:
     """TMX ETF holdings: the market values are in the fund's currency, but each row carries a "currency" that is not
     the one of its value (XIU 2026-11-18: TD 1,609,180,279 / 9,246,037 shares = 174.04, TD.TO's CAD close 174.21,
@@ -6478,6 +6613,7 @@ PATCHES = [
     Patch("yfinance_null_close_fix", "Yahoo daily bar trailing null close recovery", install_yfinance_null_close_fix, targets=_targets("yfinance", "openbb-yfinance")),
     Patch("yfinance_fund_multiples_fix", "Yahoo fund multiples", install_yfinance_fund_multiples_fix, targets=_targets("openbb-yfinance")),
     Patch("yfinance_recommendations_months", "Yahoo recommendations readable months", install_yfinance_recommendations_months, targets=_targets("openbb-yfinance")),
+    Patch("yfinance_estimates_meta", "Yahoo EPS estimates period end and accounting basis", install_yfinance_estimates_meta, targets=_targets("yfinance", "openbb-yfinance")),
     Patch("tmx_holdings_currency_fix", "TMX ETF holdings currency", install_tmx_holdings_currency_fix, targets=_targets("openbb-tmx")),
     Patch("tmx_asset_info_escape_fix", "TMX Asset Info escaping", install_tmx_asset_info_escape_fix, targets=_targets("openbb-tmx")),
     Patch("congress_search_bill_id", "Congressional search bill id", install_congress_search_bill_id, targets=_targets("openbb-congress-gov")),

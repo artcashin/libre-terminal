@@ -207,18 +207,19 @@ else:
     bond = next(x for x in cr["groups"] if x["name"] == "Bond")
     check(bond["paramName"] == "cusip" and bond.get("resetWith") == "Issuer" and "Click a CUSIP" in bond.get("prompt", ""), "Bond group: reset by Issuer, prompt until a bond is clicked")
     # Company > Estimates: duplicate Analyst consensus (already on Overview #3) gives way to Nasdaq extended consensus; Yahoo EPS revisions
-    # after it; Reported EPS history (moved from Dividends & Events, layout review 1.2) is card #3, next to EPS surprise history
+    # after it; redundant standalone Reported EPS history is removed (remains in More estimates) while EPS surprise history spans full width
     co_est = next(t for d in dashes if d["id"] == "d:eq-company" for t in d["tabs"] if t["name"] == "Estimates")
     est_items = co_est["items"]
-    check(len(est_items) == 9, f"Company > Estimates holds 9 cards ({len(est_items)})")
-    check(est_items[3]["widgetId"] == "equity_fundamental_historical_eps_yfinance_obb" and est_items[3]["uid"] == "estimates-3",
-          f"Company > Estimates card #3 is Reported EPS history ({est_items[3]['widgetId']}, {est_items[3]['uid']})")
-    check(est_items[6]["widgetId"] == "x_consensus" and est_items[6].get("params", {}).get("source") == "nasdaq",
-          f"Company > Estimates card #6 is the Nasdaq extended consensus ({est_items[6]['widgetId']}, {est_items[6].get('params')})")
-    check(est_items[7]["widgetId"] == "yfinance_estimates_eps_revisions_yfinance_obb",
-          f"Company > Estimates card #7 keeps Yahoo EPS revisions ({est_items[7]['widgetId']})")
+    check(len(est_items) == 8, f"Company > Estimates holds 8 cards ({len(est_items)})")
+    check(est_items[2]["widgetId"] == "x_earnings_history" and est_items[2]["w"] == 40,
+          f"Company > Estimates card #2 is full-width EPS surprise history ({est_items[2]['widgetId']}, w={est_items[2]['w']})")
+    check(est_items[5]["widgetId"] == "x_consensus" and est_items[5].get("params", {}).get("source") == "nasdaq",
+          f"Company > Estimates card #5 is the Nasdaq extended consensus ({est_items[5]['widgetId']}, {est_items[5].get('params')})")
+    check(est_items[6]["widgetId"] == "yfinance_estimates_eps_revisions_yfinance_obb",
+          f"Company > Estimates card #6 keeps Yahoo EPS revisions ({est_items[6]['widgetId']})")
     est_lib = next((it for it in est_items if it.get("title") == "More estimates"), None)
-    check(est_lib is not None, "More estimates library card stays on Company > Estimates")
+    check(est_lib is not None and "equity_fundamental_historical_eps_yfinance_obb" in [c["w"] for c in est_lib["choices"]],
+          "More estimates library card stays on Company > Estimates and includes Reported EPS history")
     co_fil = next(t for d in dashes if d["id"] == "d:eq-company" for t in d["tabs"] if t["id"] == "filings-sec-data")
     co_wids =[it["widgetId"] for it in co_fil["items"]]
     for req_wid in ("sec_company_filings_sec_obb", "sec_filing_headers_sec_obb", "sec_filing_viewer_sec_obb",
@@ -311,11 +312,9 @@ else:
     check(_fin[:4] == ["equity_fundamental_income_yfinance_obb", "equity_fundamental_balance_yfinance_obb", "equity_fundamental_cash_yfinance_obb",
                        "sec_segment_revenue_sec_obb"], f"Company > Financials: statements, then segment revenue as the 4th card ({_fin[:4]})")
     _est = _wids(_tab("d:eq-company", "estimates"))
-    check("equity_fundamental_historical_eps_yfinance_obb" in _est and _est.index("equity_fundamental_historical_eps_yfinance_obb") == _est.index("x_earnings_history") + 1,
-          f"Company > Estimates: Reported EPS history right after EPS surprise history ({_est})")
-    check(sum(1 for d in dashes for t in d["tabs"] for w in _wids(t) if w == "equity_fundamental_historical_eps_yfinance_obb") == 1
+    check("equity_fundamental_historical_eps_yfinance_obb" not in _est
           and "equity_fundamental_historical_eps_yfinance_obb" not in _wids(_tab("d:eq-company", "dividends-events")),
-          "Reported EPS history is placed once (moved, not copied, from Dividends & Events)")
+          "Reported EPS history is no longer a standalone card on Estimates or Dividends & Events (available in More estimates)")
     _sm = _tab("d:eq-screen", "screener-movers")
     check([it["params"].get("category") for it in _sm["items"][:3]] == ["most_advanced", "most_declined", "most_active_share_volume"]
           and _wids(_sm)[3:5] == ["yfinance_screener_builder_obb", "equity_screener_finviz_obb"],

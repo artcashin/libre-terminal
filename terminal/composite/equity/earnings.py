@@ -187,14 +187,117 @@ def _yahoo_q0_is(reported, d, eps, saved=None):
     around a report, before or after it posts the actual (NVDA 2026-11-17: rolled about 90 minutes after the release,
     with the actual not yet posted). The reported quarter's year-ago EPS is the EPS reported about a year before `d`;
     after the roll, 0q's year-ago EPS is a quarter later. Without a year-ago report: 0q still within 2% of the consensus
-    saved for `d` (if any) counts as not rolled."""
-    year_ago = next((r["actual"] for r in reported if r["date"] < d and 330 <= (dt.date.fromisoformat(d) - dt.date.fromisoformat(r["date"])).days <= 400), None)
+    saved for `d` (if any) counts as not rolled. When Yahoo gives 0q's period end and its latest reported quarter, a 0q
+    ending on or before that quarter is the one reported at the first report on or after its end."""
     q0 = eps.get("0q") or {}
+    ed, lrq = _iso_date(q0.get("end_date")), _iso_date(q0.get("last_reported_quarter"))
+    if ed and lrq:
+        in_rep = any(r["date"] == d for r in reported)
+        if ed <= lrq:
+            return in_rep
+        if in_rep:
+            return False
+        return ed <= d
+    year_ago = next((r["actual"] for r in reported if r["date"] < d and 330 <= (dt.date.fromisoformat(d) - dt.date.fromisoformat(r["date"])).days <= 400), None)
     ya = C._f(q0.get("year_ago_eps"))
     if year_ago is not None and ya is not None:
         return abs(ya - year_ago) < 0.005
     m0, s0 = C._f(q0.get("mean")), ((saved or {}).get("eps") or [None])[0]
     return not (m0 is not None and s0 and abs(m0 / s0 - 1) > 0.02)
+
+
+def _count(x):
+    """An analyst or revision count: a whole number >= 0, or None (null, "N/A", "--", NaN, negative: unknown, shown '–';
+    a genuine 0 stays 0)."""
+    v = C.num(x)
+    return int(round(v)) if v is not None and v >= 0 else None
+
+
+def _iso_date(s):
+    """'YYYY-MM-DD' when s starts with a valid calendar date, else None."""
+    s = str(s or "").strip()[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        return dt.date.fromisoformat(s).isoformat()
+    except ValueError:
+        return None
+
+
+def _fmt_month_year(iso_d):
+    """'2026-09-30' -> 'Sep 2026' (None when not a date)."""
+    d = _iso_date(iso_d)
+    return dt.date.fromisoformat(d).strftime("%b %Y") if d else None
+
+
+def _period_key(kind, date_or_label):
+    """Canonical period for comparing sources: ("Q" | "FY", year, month) from a period end (2026-09-30) or a label
+    ("Sep 2026"); None when it is neither."""
+    k = {"q": "Q", "quarterly": "Q", "fy": "FY", "y": "FY", "yearly": "FY"}.get(str(kind or "").strip().lower())
+    if not k:
+        return None
+    d = _iso_date(date_or_label)
+    ym = (int(d[:4]), int(d[5:7])) if d else _parse_fiscal_month(date_or_label)
+    return (k, ym[0], ym[1]) if ym else None
+
+
+def _key_label(pk):
+    """("Q", 2026, 9) -> 'Q Sep 2026'."""
+    return f"{pk[0]} {dt.date(pk[1], pk[2], 1).strftime('%b %Y')}"
+
+
+def _yahoo_period_label(key, end_date, stale=False):
+    """Yahoo's period with the month it ends ('Q Sep 2026 (0q)', 'FY Mar 2027 (0y)', 'Q Sep 2026 (0q · stale)'); without a
+    period end, the words ('Current quarter', + ' (stale)')."""
+    mon = _fmt_month_year(end_date)
+    if mon:
+        return f"{'Q' if str(key).endswith('q') else 'FY'} {mon} ({key}{' · stale' if stale else ''})"
+    return dict(EARN_PERIODS).get(key, str(key)) + (" (stale)" if stale else "")
+
+
+_BASIS = {"gaap": "GAAP", "nongaap": "Non-GAAP", "normalized": "Non-GAAP"}
+
+
+def _yahoo_history_basis(eps_rows):
+    """Yahoo's headline EPS basis for the ticker: the single basis every estimate row uses when uniform (catches
+    7203.T: default Non-GAAP but Non-GAAP empty so estimates and history are GAAP), else Yahoo's default methodology."""
+    rows = [r for r in eps_rows or [] if isinstance(r, dict)]
+    row_bases = {_BASIS[m] for r in rows if (m := str(r.get("methodology") or "").lower()) in _BASIS}
+    if len(row_bases) == 1:
+        return next(iter(row_bases))
+    return next((_BASIS[m] for r in rows if (m := str(r.get("default_methodology") or "").lower()) in _BASIS), None)
+
+
+def _yahoo_q0_stale(raw, today=None):
+    """Is Yahoo's current quarter (0q) a quarter already reported (Yahoo has not rolled it)? TTWO 2026-12: 0q ends
+    2026-09-30, the quarter reported 2026-11-05. {"end_date", "reported_on", "why"} or None. Without a period end, only
+    a year-ago EPS that matches the EPS reported a year before the latest report says so (never a guess on a short
+    history)."""
+    today = today or C._today()
+    q0 = next((r for r in (raw or {}).get("eps") or [] if str(r.get("period")) == "0q"), None)
+    if not q0:
+        return None
+    t_iso = today.isoformat()
+    hist = sorted({str(r.get("date") or "")[:10] for r in (raw or {}).get("hist") or []
+                   if C._f(r.get("eps_actual")) is not None and _iso_date(r.get("date")) and str(r.get("date"))[:10] <= t_iso})
+    last_d = hist[-1] if hist else None
+    ed, lrq = _iso_date(q0.get("end_date")), _iso_date(q0.get("last_reported_quarter"))
+    if ed and lrq and ed <= lrq:
+        on = [x for x in hist if x >= ed]
+        return {"end_date": ed, "reported_on": on[0] if on else lrq, "why": "quarter in Yahoo's reported history"}
+    if ed and last_d and ed <= last_d and (dt.date.fromisoformat(last_d) - dt.date.fromisoformat(ed)).days <= 90:
+        return {"end_date": ed, "reported_on": last_d, "why": "reported after the quarter ended"}
+    if ed and (today - dt.date.fromisoformat(ed)).days > 135:
+        return {"end_date": ed, "reported_on": None, "why": "quarter ended more than 135 days ago"}
+    if not ed and last_d:
+        ld = dt.date.fromisoformat(last_d)
+        year_ago = next((C._f(r.get("eps_actual")) for r in sorted((raw or {}).get("hist") or [], key=lambda r: str(r.get("date") or ""), reverse=True)
+                         if C._f(r.get("eps_actual")) is not None and _iso_date(r.get("date"))
+                         and 330 <= (ld - dt.date.fromisoformat(str(r.get("date"))[:10])).days <= 400), None)
+        ya = C._f(q0.get("year_ago_eps"))
+        if year_ago is not None and ya is not None and abs(ya - year_ago) < 0.005:
+            return {"end_date": None, "reported_on": last_d, "why": "year-ago EPS of the latest report"}
+    return None
 
 
 def _saved_cons(saved):
@@ -423,9 +526,11 @@ def _earn_model(sym, today=None, report=None, need_implied=True):
     if want and want not in {r["date"] for r in reported} and not (pending and want == cal_d):
         note, want = " ".join(x for x in (note, f"No report on {want} in Yahoo's data for {sym}: showing the latest.") if x), None
     is_latest = want is None or want == (cal_d if pending else last_d)
+    from_q0 = False
     if pending and is_latest:
         d = cal_d
         if C._yahoo_q0_is(reported, d, eps, store.get(d)):
+            from_q0 = bool(eps.get("0q"))
             e_c = C._cons(eps.get("0q")) if eps.get("0q") else {"est": C._f(cal.get("earnings_average")), "low": C._f(cal.get("earnings_low")), "high": C._f(cal.get("earnings_high")), "n": None}
             r_c = C._cons(rev.get("0q")) if rev.get("0q") else {"est": C._f(cal.get("revenue_average")), "low": C._f(cal.get("revenue_low")), "high": C._f(cal.get("revenue_high")), "n": None}
             nq_key = "+1q"
@@ -445,8 +550,18 @@ def _earn_model(sym, today=None, report=None, need_implied=True):
     else:
         raise C.CompositeError(f"Yahoo Finance has no reported earnings for '{sym}' yet.")
     nxt_date = cal_d if cal_d and cal_d > t_iso and (last_d is None or cal_d > last_d) else None
-    next_q = {"eps": C._cons(eps.get(nq_key)), "rev": C._cons(rev.get(nq_key))}
-    if nxt_date:                                  # an announced report ahead: save its consensus as it stands
+    nq_end = _iso_date((eps.get(nq_key) or {}).get("end_date"))
+    next_q = {"eps": C._cons(eps.get(nq_key)), "rev": C._cons(rev.get(nq_key)), "end_date": nq_end}
+    if from_q0:                                   # Yahoo's 0q on another basis than its headline (reported) EPS
+        q0 = eps.get("0q") or {}
+        meth, dflt = str(q0.get("methodology") or "").lower(), str(q0.get("default_methodology") or "").lower()
+        if meth in _BASIS and dflt in _BASIS and _BASIS[meth] != _BASIS[dflt]:
+            warn = (f"Yahoo's consensus for this quarter is {_BASIS[meth]} while its reported EPS is {_BASIS[dflt]}: "
+                    "the surprise may compare different bases.")
+            note = " ".join(x for x in (note, warn) if x)
+    # an announced report ahead: save its consensus as it stands, unless Yahoo's quarter ends after that report (Yahoo
+    # skipped the quarter being reported: TTWO +1q ends 2027-03-31, the report of 2027-02-09 is for December)
+    if nxt_date and (not nq_end or nq_end <= nxt_date):
         C._consensus_store(sym, nxt_date, {"eps": [next_q["eps"][k] for k in ("est", "low", "high", "n")], "rev": [next_q["rev"][k] for k in ("est", "low", "high", "n")]})
     info = C._report_info(sym, d)
     # reported revenue: Yahoo's quarterly statement for the quarter Nasdaq names, else a quarter ending up to 80 days before
@@ -590,8 +705,15 @@ def earnings(symbol="AAPL", report=None, **_):
         md.append(f"**Move around the report** (close before → day after): **{C._pct_txt(rc['move'])}**")
     nq = m["next_quarter"]
     if m["is_latest"]:                            # what lies ahead belongs to the latest report only
-        lead = "**Next quarter** (the one the company guides for)" if lt["pending"] else \
-            f"**Next report: {m['next']['date'] or 'date not announced'}** · consensus"
+        nq_end, nxt = nq.get("end_date"), m["next"]["date"]
+        per = f" (Q {C._fmt_month_year(nq_end)})" if nq_end else ""
+        if lt["pending"]:
+            lead = f"**Next quarter{per}** (the one the company guides for)"
+        elif nxt and nq_end and nq_end > nxt:     # Yahoo lists no consensus for the quarter of that report
+            lead = (f"**Next report: {nxt}** · Yahoo skipped that report's quarter; consensus shown is its next listed "
+                    f"quarter, Q {C._fmt_month_year(nq_end)}")
+        else:
+            lead = f"**Next report: {nxt or 'date not announced'}** · consensus{per}"
         md += ["", f"{lead}: revenue {big(nq['rev']['est'])} ({C._range_txt(nq['rev'], big)}, {nq['rev']['n'] or '–'} analysts) · "
                    f"EPS {C._eps_txt(nq['eps']['est'])} ({C._range_txt(nq['eps'], C._eps_txt)}, {nq['eps']['n'] or '–'})"]
     t = m["track"]
@@ -611,7 +733,9 @@ def earnings(symbol="AAPL", report=None, **_):
     if lt.get("rev_from") == "summary":
         md += ["", "*Reported revenue: from Yahoo's earnings summary, as its quarterly statement does not have this quarter yet; "
                    "used because the summary shows this report's EPS and the previous quarter's revenue as in the statement.*"]
-    md += ["", f"*{m['currency'] or 'Local currency'}. Consensus and reported EPS from Yahoo Finance on the same (adjusted) basis; reported revenue from Yahoo's "
+    basis = C._yahoo_history_basis((m.get("raw") or {}).get("eps"))
+    md += ["", f"*{m['currency'] or 'Local currency'}. Consensus and reported EPS from Yahoo Finance on the same "
+               f"({basis + ', Yahoo headline' if basis else 'Yahoo headline'}) basis; reported revenue from Yahoo's "
                "quarterly statement once posted (hours to a day after the release: until then, the release beside this card). Yahoo moves its consensus to the next quarter around a report, so the consensus of a report "
                "once it is due is the one this terminal saw before the move. Pick an earlier report above or click a date in EPS surprise "
                "history. Prices delayed.*"]
@@ -662,7 +786,9 @@ def earnings_history(symbol="AAPL", **_):
     as_of = C.newest_date([r["date"] for r in m["history"]] + [r.get("move_end") for r in m["history"]])
     # the currency Yahoo names for this company's EPS (its estimates; the history is on the same basis). None named: the
     # contract envelope blanks the amounts with a note (core/contract.py ccy_unnamed)
-    ccy = {"currency": m["currency"], "convention": f"EPS in {m['currency']} per share"} if m.get("currency") else {}
+    basis = C._yahoo_history_basis((m.get("raw") or {}).get("eps"))
+    conv = f"EPS in {m['currency']} per share" + (f" (Yahoo {basis} basis)" if basis else "")
+    ccy = {"currency": m["currency"], "convention": conv} if m.get("currency") else {}
     return {"results": rows, "sources": C._earn_sources(m)[:1], **ccy,
             **({"as_of": as_of} if as_of else {"as_of_na": "No report for this company yet."})}
 
@@ -706,38 +832,141 @@ def _nasdaq_forecast(sym):
     return C.cached(("nasdaq_forecast", sym), 3600, run)
 
 
-def _nasdaq_count(x):
-    v = C.num(x)
-    return int(round(v)) if v is not None and v >= 0 else None
-
-
-def _nasdaq_consensus(sym):
-    """Consensus EPS for up to 5 fiscal quarters and 4 fiscal years from Nasdaq / Zacks, in USD. EPS growth is only set
-    against Nasdaq's own row for the same period a year earlier (positive EPS), never against another source's figures."""
-    C.us_only(sym, "Nasdaq extended EPS forecasts")
-    raw = C._nasdaq_forecast(sym)
-    if not (raw.get("quarterly") or raw.get("yearly")):
-        raise C.CompositeError(f"Nasdaq has no multi-period EPS forecast for '{sym}'.", kind="not_covered")
+def _nasdaq_rows(raw):
+    """Rows of the Nasdaq / Zacks consensus table from its forecast answer. EPS growth is only set against Nasdaq's own
+    row for the same period a year earlier (positive EPS), never against another source's figures."""
     rows = []
     for kind, prefix in (("quarterly", "Q"), ("yearly", "FY")):
         earlier = {}                               # (year, month) -> EPS of an earlier row of this kind
-        for r in raw.get(kind) or []:
+        for r in (raw or {}).get(kind) or []:
             end = str(r.get("fiscalEnd") or "").strip()
             ym, eps = _parse_fiscal_month(end), C.num(r.get("consensusEPSForecast"))
             prev = earlier.get((ym[0] - 1, ym[1])) if ym else None
             growth = (eps - prev) / prev if eps is not None and prev is not None and prev > 0 else None
             if ym and ym not in earlier:
                 earlier[ym] = eps
+            n = _count(r.get("noOfEstimates"))
+            thin = f"Thin ({n} {'analyst' if n == 1 else 'analysts'})" if n is not None and 0 < n < 3 else None
             rows.append({"period": f"{prefix} {end}", "eps": eps, "eps_low": C.num(r.get("lowEPSForecast")), "eps_high": C.num(r.get("highEPSForecast")),
-                         "eps_n": _nasdaq_count(r.get("noOfEstimates")), "eps_growth": growth, "rev": None, "rev_low": None, "rev_high": None,
+                         "eps_n": n, "eps_growth": growth, "rev": None, "rev_low": None, "rev_high": None,
                          "rev_n": None, "rev_growth": None, "eps_chg_7d": None, "eps_chg_30d": None, "eps_chg_90d": None, "up_7d": None,
-                         "down_7d": None, "up_30d": _nasdaq_count(r.get("up")), "down_30d": _nasdaq_count(r.get("down"))})
+                         "down_7d": None, "up_30d": _count(r.get("up")), "down_30d": _count(r.get("down")),
+                         "basis": "Zacks adj.", "end_date": None, "note": thin})
+    return rows
+
+
+def _nasdaq_peer(sym):
+    """Nasdaq / Zacks forecast for comparing with Yahoo's consensus, or None: never fails the card it serves (no partial
+    noted) and is not asked when less than 2 seconds of the request's budget are left."""
+    left = C.time_left()
+    if left is not None and left < 2.0:
+        return None
+    try:
+        raw = C._nasdaq_forecast(sym)
+    except Exception:                             # noqa: BLE001  (Nasdaq down or throttled: no comparison, nothing else)
+        return None
+    return raw if isinstance(raw, dict) and (raw.get("quarterly") or raw.get("yearly")) else None
+
+
+def _peek_yahoo_est(sym):
+    """Yahoo's estimates for sym if this terminal already holds them fresh (under 10 minutes); never fetched here."""
+    with C._guard:
+        hit = C._cache.get(("est_raw", sym))
+    if not hit or time.monotonic() - hit[0] >= 600:
+        return None
+    val = hit[1].value if isinstance(hit[1], C.Partial) else hit[1]
+    return val if isinstance(val, dict) else None
+
+
+def _cross_check_consensus(y_eps, n_rows, yahoo_ccy):
+    """Yahoo's EPS consensus rows (0q..+1y, with end_date) against Nasdaq / Zacks rows, aligned on the period's kind and
+    the month it ends. {"yahoo": {"0q": [row notes]}, "nasdaq": {row index: [row notes]}, "notes": [card notes]}.
+    A period lag (Yahoo's 0q before Nasdaq's first quarter) is noted; EPS is compared only in USD (Nasdaq's currency),
+    flagged when the gap is at least 0.05 and over 20% of the larger figure."""
+    out = {"yahoo": {}, "nasdaq": {}, "notes": []}
+    ys = []
+    for r in y_eps or []:
+        k = str(r.get("period") or "")
+        pk = _period_key("Q" if k.endswith("q") else "FY", r.get("end_date")) if k in ("0q", "+1q", "0y", "+1y") else None
+        if pk:
+            ys.append((k, pk, C._f(r.get("mean")), _count(r.get("number_of_analysts")), _BASIS.get(str(r.get("methodology") or "").lower())))
+    ns = []
+    for i, r in enumerate(n_rows or []):
+        kind, _, lab = str(r.get("period") or "").partition(" ")
+        pk = _period_key(kind, lab)
+        if pk:
+            ns.append((i, pk, C._f(r.get("eps")), _count(r.get("eps_n"))))
+    if not ys or not ns:
+        return out
+
+    def add(side, k, txt):
+        out[side].setdefault(k, []).append(txt)
+    y0 = next((y for y in ys if y[0] == "0q"), None)
+    nq0 = next((n for n in ns if n[1][0] == "Q"), None)
+    if y0 and nq0 and y0[1][1:] < nq0[1][1:]:
+        if nq0[1] not in {y[1] for y in ys}:
+            out["notes"].append(f"Period lag vs Nasdaq: Yahoo 0q is {_key_label(y0[1])} and skips {_key_label(nq0[1])} (Nasdaq's active quarter).")
+            add("nasdaq", nq0[0], "Not in Yahoo (skipped quarter)")
+        else:
+            out["notes"].append(f"Period lag vs Nasdaq: Yahoo 0q is {_key_label(y0[1])} while Nasdaq has rolled to {_key_label(nq0[1])}.")
+    if yahoo_ccy and yahoo_ccy != "USD":
+        out["notes"].append(f"EPS not compared with Nasdaq / Zacks: Yahoo's figures are in {yahoo_ccy}, Nasdaq's in USD.")
+        return out
+    if yahoo_ccy != "USD":                        # Yahoo names no currency: nothing to compare against
+        return out
+    by_key = {n[1]: n for n in ns}
+    flagged = []
+    for k, pk, y, yn, basis in ys:
+        n = by_key.get(pk)
+        if not n or y is None or n[2] is None:
+            continue
+        gap = abs(y - n[2])
+        if gap >= 0.05 and gap / max(abs(y), abs(n[2])) > 0.20:
+            add("yahoo", k, f"vs Nasdaq {n[2]:.2f}" + (f" ({n[3]} est.)" if n[3] is not None else ""))
+            inner = ", ".join(x for x in (basis, f"{yn} est." if yn is not None else None) if x)
+            add("nasdaq", n[0], f"vs Yahoo {y:.2f}" + (f" ({inner})" if inner else ""))
+            flagged.append((pk, basis, yn, n[3]))
+    if flagged:
+        bases = sorted({f[1] for f in flagged if f[1]})
+        why = (f"Yahoo's figures there are {'/'.join(bases)}" if bases else "Yahoo does not name its basis there") + \
+            ", Zacks' are adjusted EPS (typically incl. stock-based compensation)"
+        gaps = [f"{_key_label(pk)}: Yahoo {yn} vs Nasdaq {nn} est." for pk, _, yn, nn in flagged
+                if yn and nn and max(yn, nn) >= 2 * min(yn, nn)]
+        out["notes"].append(f"Yahoo and Nasdaq / Zacks EPS consensus differ by more than 20% for {', '.join(_key_label(f[0]) for f in flagged)}: "
+                            + why + (f"; analyst samples differ widely ({'; '.join(gaps)})" if gaps else "") + ".")
+    return out
+
+
+def _join_note(*parts):
+    return "; ".join(p for p in parts if p) or None
+
+
+def _nasdaq_consensus(sym):
+    """Consensus EPS for up to 5 fiscal quarters and 4 fiscal years from Nasdaq / Zacks, in USD (Zacks adjusted EPS).
+    When Yahoo's estimates for the company are already loaded (never fetched here), each period is set against them."""
+    C.us_only(sym, "Nasdaq extended EPS forecasts")
+    raw = C._nasdaq_forecast(sym)
+    if not (raw.get("quarterly") or raw.get("yearly")):
+        raise C.CompositeError(f"Nasdaq has no multi-period EPS forecast for '{sym}'.", kind="not_covered")
+    rows = _nasdaq_rows(raw)
     page = f"https://www.nasdaq.com/market-activity/stocks/{urllib.parse.quote(_nasdaq_symbol(sym).lower())}/earnings"
+    notes = ["Nasdaq / Zacks adjusted EPS consensus in USD (Zacks' adjusted EPS typically includes stock-based compensation; "
+             "4-week revision counts; revenue forecasts not published by Nasdaq)."]
+    sources = [C.src("Nasdaq", "Zacks consensus EPS forecast (up to 4 fiscal years and 5 quarters)", page)]
+    y_eps = (C._peek_yahoo_est(sym) or {}).get("eps") or []
+    if any(_iso_date(r.get("end_date")) for r in y_eps if isinstance(r, dict)):
+        chk = C._cross_check_consensus(y_eps, rows, _named_ccy(y_eps))
+        for i, extra in chk["nasdaq"].items():
+            rows[i]["note"] = _join_note(rows[i]["note"], *extra)
+        notes += chk["notes"]
+        if chk["notes"] or chk["nasdaq"]:
+            sources.append(C.src("Yahoo Finance", "consensus compared (as already loaded by this terminal)",
+                                 C.YAHOO_URL + "quote/" + urllib.parse.quote(sym) + "/analysis"))
     return {"results": rows, "currency": "USD",
-            "convention": "EPS per share in USD (Nasdaq / Zacks consensus; 4-week revisions; revenue not published by Nasdaq)",
+            "convention": "EPS per share in USD (Nasdaq / Zacks adjusted consensus, typically incl. stock-based compensation; "
+                          "4-week revisions; revenue not published by Nasdaq)",
             "as_of_na": "Nasdaq / Zacks gives its consensus forecast no publication date: these are its current figures.",
-            "notes": ["Nasdaq / Zacks U.S. consensus in USD (4-week revision counts; revenue forecasts not published by Nasdaq)."],
-            "sources": [C.src("Nasdaq", "Zacks consensus EPS forecast (up to 4 fiscal years and 5 quarters)", page)]}
+            "notes": notes, "sources": sources}
 
 
 def consensus(symbol="AAPL", source="yahoo", **_):
@@ -751,21 +980,36 @@ def consensus(symbol="AAPL", source="yahoo", **_):
         return _nasdaq_consensus(sym)
     raw = C._est_raw(sym)
     eps, rev, trend, revs = ({str(r.get("period")): r for r in raw[k]} for k in ("eps", "rev", "trend", "revs"))
-    rows = []
-    for key, label in EARN_PERIODS:
+    stale = C._yahoo_q0_stale(raw)
+    rows, keys, parts_by, mismatch = [], [], [], []
+    for key, _label in EARN_PERIODS:
         e, r, t, v = eps.get(key) or {}, rev.get(key) or {}, trend.get(key) or {}, revs.get(key) or {}
         if not (e or r):
             continue
-        cur = C._f(t.get("current"))
+        cur, mean = C._f(t.get("current")), C._f(e.get("mean"))
+        end, is_stale = _iso_date(e.get("end_date")), key == "0q" and stale is not None
+        # Yahoo's EPS trend for a period can be another series than its consensus (TTWO +1q: trend 0.58, consensus 2.31):
+        # its changes would then describe another figure, so they are left blank
+        off = cur is not None and mean is not None and abs(cur - mean) > max(0.10, 0.15 * abs(mean))
 
         def chg(k):
             old = C._f(t.get(k))
-            return cur / old - 1 if cur is not None and old and old > 0 and cur > 0 else None
-        rows.append({"period": label, "eps": C._f(e.get("mean")), "eps_low": C._f(e.get("low")), "eps_high": C._f(e.get("high")), "eps_n": e.get("number_of_analysts"),
+            return None if off else cur / old - 1 if cur is not None and old and old > 0 and cur > 0 else None
+        n = _count(e.get("number_of_analysts"))
+        label = _yahoo_period_label(key, end, is_stale)
+        parts = [(f"Stale (reported {stale['reported_on']})" if stale.get("reported_on") else "Stale (already reported)") if is_stale else None,
+                 None, "Trend mismatch" if off else None,             # [1]: the basis note, set once every row is known
+                 f"Thin ({n} {'analyst' if n == 1 else 'analysts'})" if n is not None and 0 < n < 3 else None]
+        if off:
+            mismatch.append(label)
+        rows.append({"period": label, "eps": mean, "eps_low": C._f(e.get("low")), "eps_high": C._f(e.get("high")), "eps_n": n,
                      "eps_growth": C._f(e.get("growth")), "rev": C._f(r.get("mean")), "rev_low": C._f(r.get("low")), "rev_high": C._f(r.get("high")),
-                     "rev_n": r.get("number_of_analysts"), "rev_growth": C._f(r.get("growth")), "eps_chg_7d": chg("days_ago_7"), "eps_chg_30d": chg("days_ago_30"),
-                     "eps_chg_90d": chg("days_ago_90"), "up_7d": v.get("up_last_7_days"), "down_7d": v.get("down_last_7_days"),
-                     "up_30d": v.get("up_last_30_days"), "down_30d": v.get("down_last_30_days")})
+                     "rev_n": _count(r.get("number_of_analysts")), "rev_growth": C._f(r.get("growth")), "eps_chg_7d": chg("days_ago_7"), "eps_chg_30d": chg("days_ago_30"),
+                     "eps_chg_90d": chg("days_ago_90"), "up_7d": _count(v.get("up_last_7_days")), "down_7d": _count(v.get("down_last_7_days")),
+                     "up_30d": _count(v.get("up_last_30_days")), "down_30d": _count(v.get("down_last_30_days")),
+                     "basis": _BASIS.get(str(e.get("methodology") or "").lower()), "end_date": end, "note": None})
+        keys.append(key)
+        parts_by.append(parts)
     if not rows:
         if {"eps", "rev"} & set(raw.get("_failed", [])):
             raise C.CompositeError("Yahoo Finance did not answer for its estimates just now (it may be throttling). Press reload in a minute.")
@@ -774,12 +1018,48 @@ def consensus(symbol="AAPL", source="yahoo", **_):
     # differ (or one names none), the side not in the answer's currency is left blank with a note, never shown unlabelled
     e_ccy, r_ccy = _named_ccy(raw["eps"]), _named_ccy(raw["rev"])
     ccy = e_ccy or r_ccy
-    extra = {}
+    extra, notes = {}, []
     for side, own, cols in (("EPS", e_ccy, ("eps", "eps_low", "eps_high")), ("Revenue", r_ccy, ("rev", "rev_low", "rev_high"))):
         if ccy and own != ccy and any(r[c] is not None for r in rows for c in cols):
             rows = [dict(r, **{c: None for c in cols}) for r in rows]
-            extra.setdefault("notes", []).append(f"{side} estimates left blank: Yahoo Finance names "
-                                                 + (f"them in {own}, not {ccy}." if own else "no currency for them."))
+            notes.append(f"{side} estimates left blank: Yahoo Finance names " + (f"them in {own}, not {ccy}." if own else "no currency for them."))
+    # accounting basis: Yahoo's default module falls back to the other basis for a period without estimates on its own
+    bases = [r["basis"] for r in rows if r["basis"]]
+    mixed = len(set(bases)) > 1
+    if mixed:
+        dflt = _yahoo_history_basis(raw["eps"])
+        ref = dflt if dflt in bases else max(sorted(set(bases)), key=bases.count)
+        odd = [i for i, r in enumerate(rows) if r["basis"] and r["basis"] != ref]
+        for i in odd:
+            parts_by[i][1] = f"{rows[i]['basis']} (other rows {ref})"
+        notes.append(f"Yahoo mixes EPS bases: {', '.join(rows[i]['period'] for i in odd)} {'is' if len(odd) == 1 else 'are'} "
+                     f"{rows[odd[0]]['basis']}, the other periods {ref} (Yahoo falls back to the other basis where its own has no "
+                     "estimates). Compare like with like.")
+    if mismatch:
+        notes.append(f"EPS 7/30/90-day changes left blank for {', '.join(mismatch)}: Yahoo's EPS trend there does not match its "
+                     "consensus (another basis or period).")
+    if stale:
+        q0 = next((rows[i]["period"] for i, k in enumerate(keys) if k == "0q"), "0q")
+        on = f" on {stale['reported_on']}" if stale.get("reported_on") else ""
+        extra["stale"] = (f"Yahoo's current quarter ({q0}) was already reported{on}; Yahoo has not rolled its estimates to the "
+                          "next quarter yet.")
+    sources = [C.src("Yahoo Finance", "consensus estimates, EPS trend and revisions", C.YAHOO_URL + "quote/" + urllib.parse.quote(sym) + "/analysis")]
+    # a second opinion for U.S. listings: Nasdaq / Zacks on the same periods (only when Yahoo dates its periods)
+    if not C.non_us_listing(sym) and any(r["end_date"] for r in rows):
+        n_raw = C._nasdaq_peer(sym)
+        n_rows = _nasdaq_rows(n_raw) if n_raw else []
+        if n_rows:
+            chk = C._cross_check_consensus(raw["eps"], n_rows, e_ccy)
+            for i, k in enumerate(keys):
+                parts_by[i] += chk["yahoo"].get(k, [])
+            notes += chk["notes"]
+            if chk["notes"] or chk["yahoo"]:
+                page = f"https://www.nasdaq.com/market-activity/stocks/{urllib.parse.quote(_nasdaq_symbol(sym).lower())}/earnings"
+                sources.append(C.src("Nasdaq", "Zacks consensus EPS forecast, compared by period", page))
+    rows = [dict(r, note=_join_note(*parts)) for r, parts in zip(rows, parts_by)]
     if ccy:
-        extra.update(currency=ccy, convention=f"EPS per share and revenue in {ccy}")
-    return {"results": rows, **extra, "sources": [C.src("Yahoo Finance", "consensus estimates, EPS trend and revisions", C.YAHOO_URL + "quote/" + urllib.parse.quote(sym) + "/analysis")]}
+        tag = " (Yahoo mixed GAAP/Non-GAAP)" if mixed else f" (Yahoo {bases[0]})" if bases else ""
+        extra.update(currency=ccy, convention=f"EPS per share{tag} and revenue in {ccy}")
+    if notes:
+        extra["notes"] = notes
+    return {"results": rows, **extra, "sources": sources}
