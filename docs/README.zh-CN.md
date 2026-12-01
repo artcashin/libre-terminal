@@ -147,8 +147,8 @@ News 看板将精选市场头条（重复的通讯社稿件合并为一行）与
 
 | 领域 | 看板及主要标签页 |
 |---|---|
-| **概览** | **Markets Summary**：覆盖 5 个收益区间的跨资产报价板、股指与美国国债期货、自选列表、归一化表现、G10 国债收益率、美股风格箱、涨跌幅榜、地缘政治风险、航运咽喉要道、新闻及日历 |
-| **股票** | **Company**（概览、财务报表、盈利预期与 8-K 新闻稿、同业与可比公司、增长与比率及估值区间、股东与内部人、分红、SEC 文件、做空与暗池交易、期权）、**Screeners & Movers**、**Calendars & Events**、**Canada (TMX)**、**Nordics (Nasdaq Nordic)** |
+| **概览** | **Markets Summary**：覆盖 5 个收益区间的跨资产报价板、股指与美国国债期货、自选列表、归一化表现、G10 国债收益率、美股风格箱、涨跌幅榜、地缘政治风险、航运咽喉要道、新闻及日历、**Calendars & Events** |
+| **股票** | **Company**（概览、财务报表、盈利预期与 8-K 新闻稿、同业与可比公司、增长与比率及估值区间、股东与内部人、分红、SEC 文件、做空与暗池交易、期权）、**Screeners & Movers**、**Canada (TMX)**、**Nordics (Nasdaq Nordic)** |
 | **指数、ETF 与因子** | **Indices**（全球行情板、成分股、含 Shiller CAPE 在内且可追溯至 1871 年的 S&P 500 估值倍数、VIX 期货曲线）、**ETFs & Mutual Funds**（持仓、敞口、行业权重、N-PORT 文件、两只基金的持仓重叠度）、**Factors & Styles**（因子行情板、相对轮动图（RRG）、跨资产相关性与风险统计、Fama-French 因子） |
 | **利率与信用** | **Rates & Curves**（全球收益率、分国家、美国、欧元区、货币市场、CFTC 掉期与 OIS、政策预期、FOMC 文件）、**Credit**（OAS 利差、CFTC CDS 指数、私募信贷与 BDC、企业债务、银行信贷调查与压力指标、FINRA TRACE 债券查询、发行人曲线、债券定价器、债务到期墙）、**Government Finance**（公共债务、财政部现金余额、国债拍卖、美联储资产负债表、一级交易商交割失败） |
 | **衍生品** | **Equity Options**（期权链、统计、期限结构、IV 微笑、3D 曲面、Gamma 敞口与最大痛点、波动率锥、跨式、宽跨式、价差、损益图）、**Futures & Positioning**（近月合约行情板、VIX 期限结构、联邦基金隐含政策利率、WTI 曲线、历史价格，以及 S&P 500、Nasdaq、国债和外汇期货的 CFTC 持仓报告（COT）） |

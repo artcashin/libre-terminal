@@ -1,0 +1,262 @@
+"""Built-in cards that a release moved or dropped, so saved per-card preferences follow the card or are dropped.
+
+A built-in card's id (uid) is "{tab-id}-{n}": its tab and its place in that tab's definition. The page keeps per-card
+preferences under that id (view, source pick, chart strip, columns, library choice: state.cardview, srcsel, viewsel,
+colsel, libsel) and hidden cards as id lists (dashboards[id].overrides[tab].hidden). When a release reorders, moves or
+removes cards, the same id names a different card, and those preferences would land on it. MOVED_UIDS says, per
+release, where each old id went (or None: the card is gone, its preferences are dropped). The generator writes the
+last release key as "layoutRev" and each dashboard's entries as "moved"; the page (app.js applyUidMoves) remaps saved
+preferences once per release and records the release it applied in state.uidrev.
+
+Release workflow (layout changes only; nothing to do when no card moved):
+1. scripts/dashboards/uid_baseline.json is the layout of the previous release ({"rev": <next release>, "dashboards":
+   {dashboard id: {uid: signature}}}). Its "rev" is the key the moves away from that layout go under.
+2. After changing layouts, run local/tools/derive_uid_moves.py: it builds the current layout offline from the recorded
+   backend catalog, compares it to the baseline and prints a proposed MOVED_UIDS[rev] (ambiguous duplicates flagged).
+3. Review the proposal and paste it below under that rev (keys in release order; never edit a released rev).
+4. scripts/tests/test_uid_moves.py fails until every baseline card either kept its id or is mapped here.
+5. After the release, regenerate the baseline at the release tag with the next rev:
+   local/tools/derive_uid_moves.py --baseline <checkout of the tag> --rev <next release>.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+# rev -> {dashboard id: {old uid: new uid, or None when the card was removed}}; ordered by release
+MOVED_UIDS = {
+    "1.3": {
+        "d:credit": {
+            "spreads-0": "spreads-6",
+            "spreads-1": "spreads-7",
+            "spreads-2": "spreads-0",
+            "spreads-3": "spreads-1",
+            "spreads-4": "spreads-2",
+            "spreads-5": "spreads-3",
+            "spreads-6": "spreads-4",
+            "spreads-7": "spreads-5",
+        },
+        "d:energy": {
+            "global-supply-geopolitics-0": "global-supply-geopolitics-3",
+            "global-supply-geopolitics-1": "global-supply-geopolitics-2",
+            "global-supply-geopolitics-2": "global-supply-geopolitics-0",
+            "global-supply-geopolitics-3": "global-supply-geopolitics-1",
+            "global-supply-geopolitics-5": "global-supply-geopolitics-9",
+            "global-supply-geopolitics-6": "global-supply-geopolitics-5",
+            "global-supply-geopolitics-7": "global-supply-geopolitics-6",
+            "global-supply-geopolitics-8": "global-supply-geopolitics-7",
+            "global-supply-geopolitics-9": "global-supply-geopolitics-8",
+        },
+        "d:eq-company": {  # Analyst consensus replaced in place by Extended EPS consensus (estimates-5); Segments -> Financials; EPS history -> Estimates
+            "dividends-events-2": "estimates-3",
+            "dividends-events-3": "dividends-events-2",
+            "estimates-3": "estimates-4",
+            "estimates-4": "estimates-5",
+            "estimates-5": None,
+            "estimates-6": "estimates-7",
+            "estimates-7": "estimates-8",
+            "segments-kpis-0": "financials-3",
+        },
+        "d:eq-nordic": {
+            "reference-0": "market-5",
+            "reference-1": "market-6",
+        },
+        "d:eq-screen": {
+            "movers-0": "screener-movers-0",
+            "movers-1": "screener-movers-1",
+            "movers-2": "screener-movers-2",
+            "screener-0": "screener-movers-3",
+            "screener-1": "screener-movers-4",
+        },
+        "d:factors": {
+            "correlation-risk-0": "live-5",
+            "correlation-risk-1": "live-6",
+        },
+        "d:govfin": {
+            "debt-cash-6": None,
+            "debt-cash-7": "debt-cash-6",
+            "fed-balance-sheet-dealers-0": "fed-holdings-primary-dealers-0",
+            "fed-balance-sheet-dealers-1": "fed-holdings-primary-dealers-1",
+            "fed-balance-sheet-dealers-2": "fed-holdings-primary-dealers-2",
+            "fed-balance-sheet-dealers-3": "fed-holdings-primary-dealers-3",
+        },
+        "d:indices": {
+            "valuation-0": "valuation-1",
+            "valuation-1": "valuation-2",
+            "valuation-2": "valuation-0",
+            "valuation-3": None,
+        },
+        "d:macro-us": {
+            "business-surveys-2": None,
+            "business-surveys-3": None,
+            "business-surveys-4": "business-surveys-2",
+            "business-surveys-5": "business-surveys-3",
+            "business-surveys-6": "business-surveys-4",
+            "business-surveys-7": "business-surveys-5",
+        },
+        "d:markets": {  # Markets Summary diet; overview-3 (Fixed income ETFs) dropped, its twin lives on rates-credit
+            "equities-1": "equities-3",
+            "equities-2": "equities-1",
+            "equities-3": "equities-5",
+            "equities-4": "equities-6",
+            "equities-5": None,
+            "equities-6": None,
+            "equities-7": "equities-2",
+            "equities-8": "equities-4",
+            "equities-9": "equities-7",
+            "equities-10": None,
+            "equities-11": None,
+            "equities-12": None,
+            "fx-commodities-crypto-2": None,
+            "fx-commodities-crypto-3": "fx-commodities-crypto-2",
+            "fx-commodities-crypto-4": "fx-commodities-crypto-3",
+            "fx-commodities-crypto-5": "fx-commodities-crypto-4",
+            "fx-commodities-crypto-6": "fx-commodities-crypto-5",
+            "fx-commodities-crypto-7": "fx-commodities-crypto-6",
+            "fx-commodities-crypto-8": None,
+            "news-calendar-2": None,
+            "news-calendar-3": None,
+            "overview-3": None,
+            "overview-6": None,
+            "overview-7": "overview-6",
+            "overview-8": "overview-7",
+            "overview-9": "overview-8",
+            "overview-10": "overview-9",
+            "overview-11": "overview-3",
+            "overview-12": "overview-10",
+            "overview-13": "overview-11",
+            "rates-credit-1": None,
+            "rates-credit-2": "rates-credit-1",
+            "rates-credit-3": None,
+            "rates-credit-4": "rates-credit-2",
+            "rates-credit-5": "rates-credit-3",
+            "rates-credit-6": "rates-credit-4",
+            "rates-credit-7": None,
+            "rates-credit-8": None,
+            "rates-credit-9": "rates-credit-5",
+            "risk-geopolitics-3": "risk-geopolitics-4",
+            "risk-geopolitics-4": None,
+            "risk-geopolitics-5": "risk-geopolitics-3",
+            "risk-geopolitics-6": None,
+        },
+        "d:news": {
+            "company-world-0": "company-regional-0",
+            "company-world-1": "company-regional-1",
+            "regional-0": "company-regional-2",
+            "regional-1": "company-regional-3",
+        },
+        "d:rates": {
+            "euro-area-6": None,
+        },
+    },
+}
+
+
+def layout_rev():
+    """The last release key: the page records it once its saved preferences match this layout."""
+    return list(MOVED_UIDS)[-1] if MOVED_UIDS else ""
+
+
+def moved_for(dash_id):
+    """[[rev, {old: new}], ...] for one dashboard, only the releases that moved one of its cards."""
+    return [[rev, dict(m[dash_id])] for rev, m in MOVED_UIDS.items() if m.get(dash_id)]
+
+
+def card_sig(item):
+    """Short signature of what a built-in card shows: backend, widget, parameters, first library choice."""
+    choices = item.get("choices") or []
+    first = choices[0].get("w") if choices else None
+    raw = json.dumps([item.get("backend"), item.get("widgetId"), item.get("params") or {}, first], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
+
+
+def layout_sigs(dashboards):
+    """{dashboard id: {uid: sig}} for the built-in dashboards ("d:*") of a generated dashboards list."""
+    out = {}
+    for d in dashboards:
+        if not str(d.get("id", "")).startswith("d:"):
+            continue
+        out[d["id"]] = {it["uid"]: card_sig(it) for t in d.get("tabs") or [] for it in t.get("items") or []}
+    return out
+
+
+def uid_tab(uid):
+    """The tab part of a built-in uid ("overview-3" -> "overview")."""
+    return uid.rsplit("-", 1)[0] if "-" in uid else ""
+
+
+def propose(baseline, current, renamed=None):
+    """Proposed moves from `baseline` to `current` (both {dash: {uid: sig}}) and the ambiguous cases.
+
+    A baseline uid whose card is still there keeps its id. Otherwise its card is looked up by signature among current
+    cards not already explained: same tab (or the tab it was renamed/merged into) first, then anywhere on the
+    dashboard; only a unique match counts. No match: None (preferences dropped). Two equal signatures that cannot be
+    told apart are flagged and left out (the owner decides).
+    Returns ({dash: {old: new or None}}, [ambiguity messages]).
+    """
+    renamed = renamed or {}
+    moves, flags = {}, []
+    for did, old in baseline.items():
+        cur = current.get(did, {})
+        ren = renamed.get(did[2:] if did.startswith("d:") else did, {})
+        stay = {u for u, s in old.items() if cur.get(u) == s}
+        free = {u: s for u, s in cur.items() if u not in stay}       # current cards not keeping a baseline card
+        gone = sorted((u for u in old if u not in stay), key=_uid_key)
+        dm = {}
+        for u in gone:
+            s = old[u]
+            cands = sorted((v for v, vs in free.items() if vs == s), key=_uid_key)
+            if not cands:
+                dm[u] = None
+                continue
+            srcs = [x for x in gone if old[x] == s]
+            near = lambda a, b: uid_tab(b) in (uid_tab(a), ren.get(uid_tab(a)))  # noqa: E731
+            pref = [v for v in cands if near(u, v)]
+            if len(srcs) == 1 and len(cands) == 1:
+                dm[u] = cands[0]
+            elif len(pref) == 1 and [x for x in srcs if near(x, pref[0])] == [u]:
+                dm[u] = pref[0]                                        # the only one of its kind in its own tab
+            else:
+                flags.append(f"{did}: {u} ({s}) matches {cands} (old cards with this signature: {srcs}): pick by hand")
+        if dm:
+            moves[did] = dm
+    return moves, flags
+
+
+def problems(baseline, current, moves):
+    """Why `moves` ({dash: {old: new or None}}) does not explain the change from `baseline` to `current` (empty = ok)."""
+    out = []
+    for did, dm in moves.items():
+        old, cur = baseline.get(did), current.get(did, {})
+        if old is None:
+            out.append(f"{did}: not a baseline dashboard")
+            continue
+        targets = [t for t in dm.values() if t is not None]
+        if len(targets) != len(set(targets)):
+            out.append(f"{did}: two cards moved to the same id")
+        for u, t in dm.items():
+            if u not in old:
+                out.append(f"{did}: {u} is not a baseline card")
+                continue
+            if t is None:
+                continue
+            if t not in cur:
+                out.append(f"{did}: {u} -> {t}, which is not a current card")
+            elif cur[t] != old[u]:
+                out.append(f"{did}: {u} -> {t}, which shows a different card")
+            if t in old and t not in dm:
+                out.append(f"{did}: {u} -> {t}, which still holds its own baseline card (move or drop it too)")
+    for did, old in baseline.items():
+        cur, dm = current.get(did, {}), moves.get(did, {})
+        for u, s in old.items():
+            if u in dm:
+                continue
+            if cur.get(u) != s:
+                out.append(f"{did}: {u} {'shows a different card' if u in cur else 'is gone'}, and is not in MOVED_UIDS")
+    return out
+
+
+def _uid_key(u):
+    tab, _, n = u.rpartition("-")
+    return (tab, int(n)) if n.isdigit() else (u, -1)

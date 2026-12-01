@@ -115,81 +115,98 @@ PERF = lambda syms, period="YTD", **kw: X("performance", symbols=syms, period=pe
 
 DASHBOARDS = [
     # ============================================================ OVERVIEW
-    D("markets", "Markets Summary", "overview", "Cross-asset overview: equities, index and Treasury futures, sectors, rates, credit, currencies, commodities, crypto, movers and news on one screen.", [
+    D("markets", "Markets Summary", "overview", "Cross-asset overview: equities, index and Treasury futures, sectors, rates, credit, currencies, commodities, crypto and news on one screen.", [
+        # layout review 2.1: glance cards only (the chart embed is the Chart tab, credit ETFs the Rates & Credit tab);
+        # equities in the first column, everything cross-asset in the last, so no column runs past ~75 rows
         T("Overview", columns=[
-            (12, [W("x:watchlist", h=16, groups=[], cols=["name", "currency", "price", "chg_pct", "ytd"]), OVB("us_equity", 15), OVB("us_sectors", 17), OVB("fixed_income", 22)]),
-            # review G2: the chart was ~610 px and Global Yields 42 rows while Market News showed two headlines
+            (12, [W("x:watchlist", h=16, groups=[], cols=["name", "currency", "price", "chg_pct", "ytd"]), OVB("us_equity", 15), OVB("us_sectors", 17), OVB("global_markets", 26)]),
             (16, [NEWS(h=14, subject="market", title="Top market news", groups=[], compact=True),
                   PERF("^GSPC,^NDX,^DJI,^RUT", h=17, title="Normalized Performance: U.S. indices"),
-                  W("yfinance/tv_widget/view", h=15, title="Chart"),
                   X("global_yields", h=16, countries="g10", title="Global Yields (G10)", cols=["country", "m3", "y2", "y10", "slope_2s10s", "policy"]),
                   X("style_box", h=9)]),
-            # index and Treasury futures on top: 1D is the move since the last settlement (Sunday evening: since Friday's close).
-            # Added in the last column so per-card overrides keyed by position (overview-4, overview-5) keep pointing at their cards.
-            (12, [OVB("futures_brief", 12), OVB("fx", 15), OVB("global_markets", 26), OVB("commodities", 25), OVB("crypto", 20)]),
+            # index and Treasury futures on top: 1D is the move since the last settlement (Sunday evening: since Friday's close)
+            (12, [OVB("futures_brief", 12), OVB("fx", 15), OVB("commodities", 25), OVB("crypto", 20)]),
         ]),
         T("Chart", rows=[[W("yfinance/tv_widget/view", 28, 26), WATCH(12, 26)],
                          [X("chart", 28, 22, title="Compare chart",compare="^NDX,^RUT", view="pct", period="1Y", studies="ma50,ma200"), X("board", 12, 22, preset="megacaps")],
                          [X("board", 20, 18, preset="us_equity"), X("board", 20, 18, preset="global_indices")]]),
-        T("Equities", rows=[[X("board", 15, 24, preset="global_indices"), PERF("^GSPC,^STOXX50E,^N225,^HSI,EEM", w=25, h=24, title="Normalized Performance: world equities")],
-                            [X("perf_bars", 13, 18, preset="us_sectors", period="1M"), X("perf_bars", 14, 18, preset="global_markets", period="1M"),
-                             X("perf_bars", 13, 18, preset="us_industries", period="1M")],          # one horizon per row (review G2)
-                            [X("perf_bars", 14, 22, preset="themes", period="1M"), X("board", 26, 22, preset="themes")],
-                            [X("board", 15, 18, preset="volatility"), PERF("^VIX,^MOVE,^OVX", "1Y", w=12, h=18, title="Normalized Performance: volatility"), X("board", 13, 18, preset="us_factors")],
-                            MOVERS(16)]),
-        T("Rates & Credit", rows=[[X("global_yields", 24, 20), X("yield_curves", 16, 20)],
-                                  [X("policy_rates", 14, 18), X("policy_rate_history", 13, 18), X("board", 13, 18, preset="fixed_income")],
-                                  [M("credit_spreads", 14, 16), M("treasury_yields", 13, 16), M("fed_liquidity", 13, 16)],
-                                  [X("board", 20, 14, preset="us_rates"), X("cds_indices", 20, 14)]]),
-        T("FX, Commodities & Crypto", rows=[[X("board", 15, 25, preset="fx", cols=["name", "pair_last", "chg_pct", "ytd"]),
-                                             X("perf_bars", 12, 25, preset="fx", period="1M", title="Ranking: currencies vs USD"), X("fx_moves", 13, 25, period="1M")],
+        # layout review 1.5 / 2.1: world indices, the sector ranking and volatility on the first screen; the movers trio lives in
+        # Screeners & Movers, the theme ranking and table in Screeners > Themes
+        T("Equities", rows=[[X("board", 15, 22, preset="global_indices"), X("perf_bars", 12, 22, preset="us_sectors", period="1M"), X("board", 13, 22, preset="volatility")],
+                            [PERF("^GSPC,^STOXX50E,^N225,^HSI,EEM", w=20, h=18, title="Normalized Performance: world equities"),
+                             PERF("^VIX,^MOVE,^OVX", "1Y", w=20, h=18, title="Normalized Performance: volatility")],
+                            [X("perf_bars", 14, 18, preset="global_markets", period="1M"), X("perf_bars", 13, 18, preset="us_industries", period="1M"),
+                             X("board", 13, 18, preset="us_factors")]]),          # one horizon per row (review G2)
+        # layout review 2.1: what moved in rates and credit; curves, policy-rate history and liquidity live in Rates & Curves
+        T("Rates & Credit", rows=[[X("global_yields", 24, 20), X("policy_rates", 16, 20)],
+                                  [X("board", 14, 18, preset="fixed_income"), M("credit_spreads", 13, 18), M("treasury_yields", 13, 18)],
+                                  [X("cds_indices", 40, 14)]]),
+        T("FX, Commodities & Crypto", rows=[[X("board", 20, 25, preset="fx", cols=["name", "pair_last", "chg_pct", "ytd"]),
+                                             X("perf_bars", 20, 25, preset="fx", period="1M", title="Ranking: currencies vs USD")],
                                             [X("board", 15, 22, preset="commodities"), X("perf_bars", 12, 22, preset="commodities", period="1M"), PERF("CL=F,GC=F,HG=F,NG=F", "1Y", w=13, h=22, title="Normalized Performance: commodities")],
-                                            [X("board", 15, 18, preset="crypto"), PERF("BTC-USD,ETH-USD,SOL-USD", "1Y", w=13, h=18, title="Normalized Performance: crypto"), X("crypto_vol", 12, 18, title="Bitcoin implied vs realised volatility")]]),
+                                            [X("board", 20, 18, preset="crypto"), PERF("BTC-USD,ETH-USD,SOL-USD", "1Y", w=20, h=18, title="Normalized Performance: crypto")]]),
+        # layout review 2.1: a glance; tanker transits and GPR by country live in Trade & Shipping and Economy by Country
         T("Risk & Geopolitics", columns=[
             (14, [X("board", h=30, preset="risk_monitor")]),
-            (13, [M("gpr_daily", h=15, since="2019"), M("oil_volatility", h=15, since="2021")]),
-            (13, [M("policy_uncertainty", h=15, since="2019"), M("chokepoint_tankers", h=15, since="2023")]),
-        ], rows=[[X("chokepoint_monitor", 24, 16), X("gpr_table", 16, 16)]]),
-        T("News & Calendar", rows=[[NEWS(27, 22, subject="market", mode="monitor", title="Market monitor (newest first)", groups=[]), W("economy/calendar", 13, 22, title="Economic calendar (upcoming)", **ECON_CAL)],
-                                   [W("equity/calendar/earnings", 20, 16, provider="nasdaq"), W("equity/calendar/ipo", 20, 16)]]),
+            (26, [M("gpr_daily", h=15, since="2019"), M("oil_volatility", h=15, since="2021")]),
+        ], rows=[[X("chokepoint_monitor", 24, 16), M("policy_uncertainty", 16, 16, since="2019")]]),
+        # earnings and IPO calendars are one click away in Calendars & Events (layout review 1.1)
+        T("News & Calendar", rows=[[NEWS(27, 22, subject="market", mode="monitor", title="Market monitor (newest first)", groups=[]), W("economy/calendar", 13, 22, title="Economic calendar (upcoming)", **ECON_CAL)]]),
     ], groups=[dict(SYMBOL, value="^GSPC")]),
+
+    # layout review 1.1: a "what's coming" view for every user, not only equities (id kept: saved state is keyed by it)
+    D("eq-calendar", "Calendars & Events", "overview", "The economic calendar, earnings, dividends, splits, IPOs and newly filed reports.", [
+        T("Economic", rows=[[W("economy/calendar", 40, 24, title="Economic calendar (upcoming events)", **ECON_CAL)]],
+          auto=["federal_reserve/release_calendar", "usda/report_calendar"]),
+        # the week ahead: earnings first (full width, by date), then dividends, splits and IPOs
+        T("Corporate", rows=[[W("equity/calendar/earnings", 40, 20, provider="nasdaq", title="Earnings calendar (next 7 days)", sort="report_date:asc")]],
+          auto=["equity/calendar/dividend", "equity/calendar/splits", "equity/calendar/ipo", "nasdaq/markets/upcoming", "equity/calendar/*",
+                "equity/discovery/latest_financial_reports", "equity/discovery/filings"]),
+    ]),
 
     # ============================================================ EQUITIES
     D("eq-company", "Company", "equities", "Everything about one company: price, profile, statements, estimates, ownership, filings, options. Type a ticker once.", [
-        # Tab order follows how an analyst works a name: DES, FA, EE/ANR, RV, HDS, EVTS, then the U.S.-only depth (SEC, filings, shorts, options).
+        # Tab order follows how an analyst works a name (layout review 1.2): what it is, how it trades against peers, what it earns,
+        # what it is worth, who owns and shorts it, events and options, then the raw filings.
         # DES: chart, snapshot and company news first, consensus and recent analyst actions beside them, comps below
         T("Overview", columns=[(24, [W("yfinance/tv_widget/view", h=22), X("snapshot", h=26)]),
                                (16, [NEWS(h=22, subject="symbol", title="Company news"), W("equity/estimates/consensus", h=12, title="Analyst consensus"),
                                      W("equity/estimates/price_target", h=14, title="Latest analyst actions", **ANALYST_ACTIONS)])],
           rows=[[X("comps", 40, 16, title="Comparable companies")]]),
-        T("Financials", cols=1, h=16, auto=["equity/fundamental/income", "equity/fundamental/balance", "equity/fundamental/cash"]),
-        # EE / ANR, earnings day first: the report against the consensus (with the reaction and the next quarter the company
-        # guides for), how the consensus is moving, the record of surprises, what analysts did since; everything else in one library
-        T("Estimates", rows=[
-            [X("earnings", 18, 22, title="Earnings: expected vs reported"), X("earnings_release", 22, 22, title="Earnings release (SEC 8-K, exhibit 99.1)")],
-            [X("earnings_history", 20, 16, title="EPS surprise history"), X("consensus", 20, 16, title="Consensus and revisions")],
-            [W("equity/estimates/price_target", 20, 14, title="Analyst actions", **ANALYST_ACTIONS),
-             X("consensus", 20, 14, source="nasdaq", title="Extended EPS consensus (4FY / 5Q)",
-               cols=["period", "eps", "eps_low", "eps_high", "eps_n", "eps_growth", "up_30d", "down_30d"])],
-            [W("yfinance/estimates/eps_revisions", 20, 12, title="EPS estimate revisions: analysts raising vs cutting (7 and 30 days)"),
-             LIB("More estimates", ["rest:yfinance/estimates/*", "rest:equity/estimates/*"], w=20, h=12)]]),
         T("Price & Peers", rows=[[X("chart", 40, 24, compare="^GSPC", view="pct", period="1Y")],
                                  [X("comps", 40, 18)], [W("equity/fundamental/metrics", 20, 14), W("equity/price/quote", 20, 14)],
                                  [W("equity/profile", 20, 14, title="Company profile"), W("x:risk_stats", 20, 14, wid="x_peer_risk")]],
           auto=["yfinance/asset_info/view", "equity/price/historical", "equity/compare/peers", "equity/compare/groups", "equity/price/nbbo"]),
+        # the three statements, then segment revenue from SEC filings (keyless, U.S. filers; the former Segments & KPIs tab,
+        # layout review 1.2); the KPI endpoints after it need legacy V4 (FMP / Intrinio)
+        T("Financials", cols=1, h=16, auto=["equity/fundamental/income", "equity/fundamental/balance", "equity/fundamental/cash",
+                                            W("sec/section_markdown", 40, 20, wid="sec_segment_revenue_sec_obb", title="Segment revenue (SEC filings)"),
+                                            "equity/fundamental/revenue_per_segment", "equity/fundamental/revenue_per_geography", "equity/fundamental/employee_count",
+                                            "equity/fundamental/historical_attributes", "equity/fundamental/latest_attributes", "equity/fundamental/search_attributes",
+                                            "equity/fundamental/esg_score"]),
         # Stage 3 8d: where the multiple sits in its own 3/5/10-year history, and what drives the return on equity
         T("Growth & Ratios", rows=[[X("valuation_bands", 24, 16, title="Valuation bands"), X("roic_dupont", 16, 16)]],
           auto=["equity/fundamental/income_growth", "equity/fundamental/balance_growth", "equity/fundamental/cash_growth", "equity/fundamental/ratios",
                                     "equity/historical_market_cap", "equity/fundamental/trailing_dividend_yield", "equity/price/performance"]),
+        # EE / ANR, earnings day first: the report against the consensus (with the reaction and the next quarter the company
+        # guides for), how the consensus is moving, the record of surprises, what analysts did since; everything else in one library
+        T("Estimates", rows=[
+            [X("earnings", 18, 22, title="Earnings: expected vs reported"), X("earnings_release", 22, 22, title="Earnings release (SEC 8-K, exhibit 99.1)")],
+            # the record of surprises beside the reported EPS it is measured against (moved from Dividends & Events, layout review 1.2)
+            [X("earnings_history", 20, 16, title="EPS surprise history"), W("equity/fundamental/historical_eps", 20, 16)],
+            [X("consensus", 20, 16, title="Consensus and revisions"), W("equity/estimates/price_target", 20, 16, title="Analyst actions", **ANALYST_ACTIONS)],
+            [X("consensus", 20, 14, source="nasdaq", title="Extended EPS consensus (4FY / 5Q)",
+               cols=["period", "eps", "eps_low", "eps_high", "eps_n", "eps_growth", "up_30d", "down_30d"]),
+             W("yfinance/estimates/eps_revisions", 20, 14, title="EPS estimate revisions: analysts raising vs cutting (7 and 30 days)")],
+            [LIB("More estimates", ["rest:yfinance/estimates/*", "rest:equity/estimates/*"], w=40, h=12)]]),
         T("Ownership & Insiders", auto=["yfinance/ownership/major", "yfinance/ownership/institutional", "yfinance/ownership/mutual_fund", "equity/ownership/insider_trading",
                                          "equity/ownership/share_statistics", "yfinance/ownership/*", "equity/ownership/institutional", "equity/ownership/major_holders", "sec/beneficial_ownership",
                                          "equity/fundamental/management", "equity/fundamental/management_compensation", "sec/executive_compensation", "sec/management_profiles",
                                          "sec/pay_versus_performance"]),
-        T("Dividends & Events", auto=["yfinance/company_calendar", "equity/fundamental/dividends", "equity/fundamental/historical_eps", "equity/fundamental/historical_splits",
+        T("Shorts & Dark Pool", auto=["equity/shorts/*", "equity/darkpool/otc"]),
+        T("Dividends & Events", auto=["yfinance/company_calendar", "equity/fundamental/dividends", "equity/fundamental/historical_splits",
                                        "equity/fundamental/transcript", "equity/calendar/events"]),
-        # SEC segment revenue (keyless, U.S. filers) opens the tab; the KPI endpoints after it need legacy V4 (FMP / Intrinio)
-        T("Segments & KPIs", rows=[[W("sec/section_markdown", 40, 20, wid="sec_segment_revenue_sec_obb", title="Segment revenue (SEC filings)")]], auto=["equity/fundamental/revenue_per_segment", "equity/fundamental/revenue_per_geography", "equity/fundamental/employee_count",
-                                    "equity/fundamental/historical_attributes", "equity/fundamental/latest_attributes", "equity/fundamental/search_attributes", "equity/fundamental/esg_score"]),
+        T("Options", rows=[[W("derivatives/options/chains", 40, 16, provider="yfinance", groups=["Symbol"])]], auto=["cboe/options/term_structure", "cboe/options/smile", "cboe/options/surface", "cboe/options/stats"]),
         # filings & header drill-down into the viewer first, then overview/MD&A/sections/exhibits, then XBRL & as-filed statements
         T("Filings & SEC Data", rows=[
             [W("sec/company_filings", 20, 14), W("sec/filing_headers", 20, 14)],
@@ -205,13 +222,11 @@ DASHBOARDS = [
              W("sec/standardized_statement", 20, 16, wid="sec_balance_sheet_facts_sec_obb")],
             [W("sec/standardized_statement", 20, 16, wid="sec_cash_flow_facts_sec_obb"), W("sec/as_filed_statement", 20, 16)],
         ], auto=[W("nasdaq/equity/filings_viewer", 20, 16), W("equity/compare/company_facts", 20, 16), "equity/fundamental/reported_financials"]),
-        T("Shorts & Dark Pool", auto=["equity/shorts/*", "equity/darkpool/otc"]),
-        T("Options", rows=[[W("derivatives/options/chains", 40, 16, provider="yfinance", groups=["Symbol"])]], auto=["cboe/options/term_structure", "cboe/options/smile", "cboe/options/surface", "cboe/options/stats"]),
     ], groups=[SYMBOL, REPORT], more=["equity/fundamental/*"]),
 
     D("eq-screen", "Screeners & Movers", "equities", "Find stocks: screeners, daily movers, sectors and industries, relative rotation, symbol lookup.", [
-        T("Screener", rows=[[W("yfinance/screener_builder/view", 40, 30)], [W("equity/screener", 40, 20, provider="finviz")]]),
-        T("Movers", rows=[MOVERS(18)],
+        # layout review 1.3: today's movers (an 18-row strip) on top of the screeners, one tab instead of two
+        T("Screener & Movers", rows=[MOVERS(18), [W("yfinance/screener_builder/view", 40, 30)], [W("equity/screener", 40, 20, provider="finviz")]],
           auto=["re:equity/discovery/(?!filings|latest|gainers|losers|active).*", "equity/market_snapshots"]),
         T("Sectors & Industries", rows=[[X("perf_bars", 13, 18, preset="us_sectors"), X("board", 14, 18, preset="us_sectors"), X("board", 13, 18, preset="us_industries")]],
           auto=["yfinance/sectors/*", "yfinance/industry/*"]),
@@ -228,15 +243,6 @@ DASHBOARDS = [
                                        "re:regulators/sec/(symbol_map|cik_map|sic_search)", "sec/schema_files"]),
     ], more=["equity/discovery/*", "equity/*"]),
 
-    D("eq-calendar", "Calendars & Events", "equities", "The economic calendar, earnings, dividends, splits, IPOs and newly filed reports.", [
-        T("Economic", rows=[[W("economy/calendar", 40, 24, title="Economic calendar (upcoming events)", **ECON_CAL)]],
-          auto=["federal_reserve/release_calendar", "usda/report_calendar"]),
-        # the week ahead: earnings first (full width, by date), then dividends, splits and IPOs
-        T("Corporate", rows=[[W("equity/calendar/earnings", 40, 20, provider="nasdaq", title="Earnings calendar (next 7 days)", sort="report_date:asc")]],
-          auto=["equity/calendar/dividend", "equity/calendar/splits", "equity/calendar/ipo", "nasdaq/markets/upcoming", "equity/calendar/*",
-                "equity/discovery/latest_financial_reports", "equity/discovery/filings"]),
-    ]),
-
     D("eq-canada", "Canada (TMX)", "equities", "Toronto Stock Exchange: company pages, fundamentals, screener, movers, insiders, short interest and news.", [
         T("Company", auto=["tmx/equity/asset_info/view", "tmx/equity/fundamental/*", "tmx/equity/filings_view", "tmx/equity/ownership/insider_transactions"]),
         # Fund Info describes an ETF: pinned to XIU, not the dashboard's stock picker (review A3: it ran on BCE)
@@ -249,10 +255,11 @@ DASHBOARDS = [
     D("eq-nordic", "Nordics (Nasdaq Nordic)", "equities", "Stockholm, Copenhagen, Helsinki and Iceland: screener, fundamentals, movers, bonds and news. Tickers look like VOLV B or NOVO B.", [
         # an index board first (Yahoo, keyless), then the exchange's own lists
         T("Market", rows=[[X("board", 16, 26, preset="nordics", groups=[]), PERF("^OMX,^OMXC25,^OMXH25,OBX.OL", "1Y", w=24, h=26, title="Normalized Performance: Nordic indices")]],
-          auto=["nasdaq/nordic/movers", "nasdaq/nordic/screener", "nasdaq/nordic/news"]),
+          auto=["nasdaq/nordic/movers", "nasdaq/nordic/screener", "nasdaq/nordic/news", "nasdaq/nordic/holidays", "nasdaq/nordic/trading_hours"]),
         T("Company", auto=["nasdaq/nordic/info", "nasdaq/nordic/fundamentals", "nasdaq/nordic/historical", "nasdaq/nordic/historical_trades", "nasdaq/nordic/dividends"]),
-        T("Rates & Derivatives", auto=["nasdaq/nordic/bond_yields", "nasdaq/nordic/mortgage_rates", "nasdaq/nordic/index_factors", "nasdaq/nordic/derivatives_volume", "nasdaq/nordic/knocked_out"]),
-        T("Reference", auto=["nasdaq/nordic/*"]),
+        # the exchange's reference lists (holidays, trading hours) close the Market tab; anything new from the exchange lands here
+        T("Rates & Derivatives", auto=["nasdaq/nordic/bond_yields", "nasdaq/nordic/mortgage_rates", "nasdaq/nordic/index_factors", "nasdaq/nordic/derivatives_volume", "nasdaq/nordic/knocked_out",
+                                       "nasdaq/nordic/*"]),
     ], groups=[dict(SYMBOL, value="VOLV B")]),
 
     # ============================================================ INDICES / ETFs / FUNDS
@@ -262,9 +269,9 @@ DASHBOARDS = [
         T("History & Constituents", rows=[[W("index/price/historical", 40, 20, chart=True, params={"symbol": "^GSPC"}, title="S&P 500 price history")]],
           auto=["index/price/historical", "index/snapshots", W("index/constituents", title="Index constituents (FTSE 100; Cboe Europe indices)"),
                 W("index/sectors", title="Index sector weights (S&P/TSX)"), "index/available", "index/search", "cboe/index/documents_viewer"]),
-        T("Valuation", rows=[[PERF("RSP,SPY,QQQ,IWM", "3Y", w=22, h=18, title="Normalized Performance: equal weight vs cap weight"), X("board", 18, 18, preset="megacaps")],
-                             [X("sp500_multiples", 40, 18)]],
-          auto=["economy/share_price_index", "economy/risk_premium"]),
+        T("Valuation", rows=[[X("sp500_multiples", 40, 18)],
+                             [PERF("RSP,SPY,QQQ,IWM", "3Y", w=22, h=18, title="Normalized Performance: equal weight vs cap weight"), X("board", 18, 18, preset="megacaps")]],
+          auto=["economy/risk_premium"]),
         T("Volatility", rows=[[X("board", 16, 16, preset="volatility"), PERF("^VIX,^VVIX,^MOVE", "1Y", w=24, h=16, title="Normalized Performance: volatility indices")],
                               [W("derivatives/futures/curve", 20, 16, provider="cboe", params={"symbol": "VX"}, title="VIX futures curve", plot={"x": "expiration", "ys": ["price"], "split": "", "type": "line"}),
                                W("cboe/futures/settlement_prices", 20, 16)]]),
@@ -306,7 +313,7 @@ DASHBOARDS = [
         T("Euro Area", rows=[[W("fixedincome/government/yield_curve", 22, 18, chart=True, provider="ecb"), W("ecb/key_interest_rates", 18, 18)],
                              [X("rate_history", 20, 16, country="germany,france,italy,spain", duration="long", start="2015", title="Euro-area 10-year yields (monthly, OECD)", groups=[]),
                               M("euro_spreads", 20, 16, since="2015")]],
-          auto=["fixedincome/rate/estr", "fixedincome/rate/ecb", W("ecb/mfi_interest_rates", params={"symbol": "household_loans_for_house_purchase"}), "ecb/eligible_assets"], groups=[]),
+          auto=["fixedincome/rate/estr", "fixedincome/rate/ecb", W("ecb/mfi_interest_rates", params={"symbol": "household_loans_for_house_purchase"})], groups=[]),
         # SOFR and fed funds as cards; every other money-market and policy rate in one library card
         T("Money Markets", rows=[[M("policy_corridor", 20, 16, since="2022"), M("fed_liquidity", 20, 16)], [M("fed_balance_sheet", 13, 16), M("cb_balance_sheets", 14, 16, since="2019"), M("money_supply", 13, 16)],
                                  [W("fixedincome/rate/sofr", 13, 18), W("fixedincome/rate/effr", 13, 18),
@@ -330,10 +337,10 @@ DASHBOARDS = [
     ], groups=[COUNTRY], more=["fixedincome/government/*", "fixedincome/rate/*"]),
 
     D("credit", "Credit", "rates", "Credit spreads by rating and region, sovereign spreads, private credit and loans, corporate debt, bank lending, stress, CDS index trades and bond lookup.", [
-        # Spreads first: credit ETFs (keyless) on top, then ICE BofA option-adjusted spreads (FRED) by rating, region and euro sovereigns
-        T("Spreads", groups=[], rows=[[X("board", 14, 18, preset="fixed_income"), PERF("LQD,HYG,EMB,BKLN,TLT", "1Y", w=26, h=18, title="Normalized Performance: credit vs Treasuries")],
-                           [M("credit_spreads", 14, 16, since="2019"), M("ig_by_rating", 13, 16, since="2023"), M("hy_by_rating", 13, 16, since="2023")],
-                           [X("cds_indices", 14, 16), X("cds_history", 13, 16), M("credit_regions", 13, 16, since="2023")]],
+        # Spreads first: ICE BofA option-adjusted spreads (FRED) by rating and region, CDS indices, then the credit ETFs (layout review 1.5)
+        T("Spreads", groups=[], rows=[[M("credit_spreads", 14, 16, since="2019"), M("ig_by_rating", 13, 16, since="2023"), M("hy_by_rating", 13, 16, since="2023")],
+                           [X("cds_indices", 14, 16), X("cds_history", 13, 16), M("credit_regions", 13, 16, since="2023")],
+                           [X("board", 14, 18, preset="fixed_income"), PERF("LQD,HYG,EMB,BKLN,TLT", "1Y", w=26, h=18, title="Normalized Performance: credit vs Treasuries")]],
           auto=["fixedincome/bond_indices", W("fixedincome/corporate/hqm", plot={"x": "maturity", "ys": ["rate"], "split": "", "type": "line"}), "fixedincome/corporate/spot_rates", "fixedincome/mortgage_indices", "cftc/cds_index_trades"]),
         T("Private Credit & Loans", groups=[], rows=[[X("board", 15, 26, preset="private_markets"), PERF("BIZD,BKLN,JAAA,HYG,PSP", "3Y", w=25, h=26, title="Normalized Performance: BDCs, loans, CLOs, high yield, listed PE")],
                                           [M("bank_lending", 14, 18), C("alt_managers", "revenue", 13, 18, period="annual"), METRICS("ARCC,OBDC,BXSL,FSK,MAIN,GBDC", "Valuation and yield: BDCs", 13, 18)],
@@ -363,17 +370,19 @@ DASHBOARDS = [
                 "prompt": "Click a CUSIP in the bonds table, or a point on the issuer yield curve, to load that bond's trade history."}],
        more=["fixedincome/*", "finra/fixedincome/*"]),
 
-    D("govfin", "Government Finance", "rates", "U.S. public debt, the Treasury's daily cash position, auctions, Fed balance sheet and primary dealers.", [
+    # layout review 2.6 (option B): stays with rates (auctions, TGA and dealers are rates-desk data); the two descriptions point to each other
+    D("govfin", "Government Finance", "rates", "U.S. public debt and deficit, the Treasury's daily cash position, auctions, the Fed's holdings and primary dealers. "
+      "Where federal money goes (agencies, awards, recipients): Federal Spending.", [
         # Treasury's own daily data (keyless) first, then the FRED history charts
         T("Debt & Cash", rows=[[W("ustreasury/debt_to_penny", 20, 14), W("ustreasury/daily_statement", 20, 14, title="Treasury cash (TGA closing balance, Daily Treasury Statement)",
                                                                                      plot={"x": "date", "ys": ["Treasury General Account (TGA) Closing Balance (Open Today)"], "split": "", "type": "line"})],
                                [M("federal_debt", 13, 16, since="1990"), M("federal_deficit", 14, 16, since="1990"), M("federal_interest_tariffs", 13, 16, since="2000")],
-                               [M("defense_spending", 20, 16, since="2000"), M("trade_uncertainty", 20, 16, since="2015")]],
-          auto=["ustreasury/bulletin"]),
+                               [M("defense_spending", 20, 16, since="2000"), W("ustreasury/bulletin", 20, 16)]]),      # trade policy uncertainty: Trade & Shipping
         T("Auctions", auto=[W("ustreasury/auction_results", sort="auction_date:desc"), "ustreasury/upcoming_auctions",
                             "ustreasury/weekly_bill_offerings", W("fixedincome/government/treasury_auctions", sort="auction_date:desc")]),
         # review H1: dealer fails open as the two totals over time (fails to deliver / to receive; the table is a click away)
-        T("Fed Balance Sheet & Dealers", auto=["economy/central_bank_holdings", "economy/primary_dealer_positioning",
+        # the Fed balance-sheet chart is in Rates & Curves > Money Markets; this tab is the Fed's holdings and the dealers (layout review 1.6)
+        T("Fed Holdings & Primary Dealers", auto=["economy/central_bank_holdings", "economy/primary_dealer_positioning",
                                                 W("economy/primary_dealer_fails", plot={"x": "date", "ys": ["FTD Total", "FTR Total"], "split": "", "type": "line"}),
                                                 # review H1: the newest month, largest holders first
                                                 W("federal_reserve/international_portfolio_investment",
@@ -476,11 +485,12 @@ DASHBOARDS = [
                                     W("eia/electricity_grid/generation_by_fuel", 20, 16, title="U.S. lower-48 generation by fuel (hourly, MWh)", params={"respondent": "united_states_lower_48"},
                                       plot={"x": "date", "ys": ["value"], "split": "type_name", "type": "line"})],
                                    [W("eia/nuclear_outages/us_nuclear_outages", 20, 14, title="U.S. nuclear outages")]]),
-        T("Global Supply & Geopolitics", rows=[[X("chokepoint_monitor", 24, 18), M("chokepoint_tankers", 16, 18, since="2023")],
-                                               [M("oil_producers", 20, 16, since="2019"), M("world_oil_balance", 20, 16, since="2019")],
-                                               [M("red_sea_diversion", 20, 16, since="2023"), M("gpr_daily", 20, 16, since="2019")],
+        # oil first (layout review 1.5): production and the world balance, tanker transits, then the shipping chokepoints
+        T("Global Supply & Geopolitics", rows=[[M("oil_producers", 14, 16, since="2019"), M("world_oil_balance", 13, 16, since="2019"), M("chokepoint_tankers", 13, 16, since="2023")],
+                                               [X("chokepoint_monitor", 24, 18), M("red_sea_diversion", 16, 18, since="2023")],
                                                [X("board", 14, 18, preset="shipping"), W("imf/portwatch/disruption_events", 26, 18, title="Current shipping and port disruptions")],
-                                               [W("jodi/oil/production", 20, 16, title="Crude production by country (JODI)"), W("jodi/oil/exports", 20, 16, title="Crude exports by country (JODI)")]]),
+                                               [W("jodi/oil/production", 14, 16, title="Crude production by country (JODI)"), W("jodi/oil/exports", 13, 16, title="Crude exports by country (JODI)"),
+                                                M("gpr_daily", 13, 16, since="2019")]]),
         T("Outlooks & Reports", rows=[[M("oil_price_forecast", 14, 16, since="2022"), M("oecd_oil_stocks", 13, 16, since="2019"), M("gas_price_forecast", 13, 16, since="2022")]],
           auto=["commodity/short_term_energy_outlook", "eia/aeo", "eia/ieo", "eia/rss_feed", "federal_reserve/dallas/energy_survey", "federal_reserve/dallas/breakeven_prices",
                 "re:federal_reserve/kc/.*energy.*"]),
@@ -572,7 +582,7 @@ DASHBOARDS = [
                                        [LIB("Consumer, household and housing surveys (Fed banks)", ["re:federal_reserve/ny/(consumer_.*|household.*|sce.*)", "re:federal_reserve/.*(housing|home|retail).*"], 40, 24)]]),
         T("Business Surveys", rows=[[LIB("Manufacturing surveys (regional Feds)", ["re:federal_reserve/.*manufactur.*"], 20, 24),
                                      LIB("Services, CFO and other business surveys", ["re:federal_reserve/.*(service|business|cfo|survey|outlook|economic_conditions|economic_indicators).*"], 20, 24)]],
-          auto=["economy/survey/*"]),
+          auto=["re:economy/survey/(?!bls_).*"]),          # BLS search and series: Data Explorers > FRED & BLS (layout review 1.5)
         # gauges whose regional-Fed pages moved or changed layout (parked in Data status), from their FRED copies
         T("Regional Feds", rows=[[M("sticky_cpi", 10, 16, since="2019"), M("wage_tracker", 10, 16, since="2015"), M("texas_manufacturing", 10, 16, since="2019"),
                                   M("global_activity", 10, 16, since="2015")],
@@ -645,7 +655,8 @@ DASHBOARDS = [
         T("Members & Committees", auto=["uscongress/members", "uscongress/member_info", "uscongress/member_legislation", "uscongress/member_votes", "uscongress/committee_members", "uscongress/committee_info"]),
         T("Calendars & Reports", auto=["uscongress/*"]),
     ]),
-    D("spending", "Federal Spending", "policy", "Where U.S. federal money goes: agencies, awards, loans and recipients (USAspending).", [
+    D("spending", "Federal Spending", "policy", "Where U.S. federal money goes: agencies, awards, loans and recipients (USAspending). "
+      "Deficit, debt, Treasury cash and auctions: Government Finance.", [
         T("Spending & Awards", auto=["ustreasury/spending_explorer", W("ustreasury/award_search", sort="award_amount:desc"),
                                       W("ustreasury/recipient_search", sort="amount:desc"), "ustreasury/award_info", "ustreasury/recipient_info",
                                       "ustreasury/award", "ustreasury/recipient_awards"]),
@@ -658,11 +669,12 @@ DASHBOARDS = [
                             NEWS(14, 30, subject="market", mode="monitor", feeds="official", title="Official releases (central banks, statistics, regulators)", groups=[])],
                            [NEWS(20, 22, subject="market", title="Top market news (most material first)", groups=[]),
                             NEWS(20, 22, subject="market", mode="monitor", feeds="wires", title="Wires & financial press (newest first)", groups=[])]]),
-        # company news follows the Symbol at the top (ranked: issuer filings, press, home-market press); world news needs a paid FMP plan (last)
-        T("Company & World", rows=[[NEWS(24, 24, subject="symbol", title="Company news"), LIB("Raw news feeds (unfiltered)", ["news/company", "news/rss", "yfinance/news"], 16, 24, first="news/company")]],
+        # company news follows the Symbol at the top (ranked: issuer filings, press, home-market press), the regional feeds below
+        # (not linked to the Symbol); world news needs a paid FMP plan (last). Layout review 1.4: one tab instead of two thin ones
+        T("Company & Regional", rows=[[NEWS(24, 24, subject="symbol", title="Company news"), LIB("Raw news feeds (unfiltered)", ["news/company", "news/rss", "yfinance/news"], 16, 24, first="news/company")],
+                                      [NEWS(20, 26, subject="market", mode="monitor", feeds="ea", title="Regional news monitor", groups=[]),
+                                       W("nasdaq/nordic/news", 20, 26, groups=[])]],
           auto=["news/world"]),
-        T("Regional", rows=[[NEWS(20, 26, subject="market", mode="monitor", feeds="ea", title="Regional news monitor", groups=[])]],
-          auto=["nasdaq/nordic/news"], groups=[]),
     ], groups=[dict(SYMBOL, value="AAPL")], more=["news/*"]),
     # SEC filings, plus the SEC's enforcement and adviser data (folded in from the former SEC & Regulation dashboard)
     D("filings", "SEC Filings & Enforcement", "research", "Search and read SEC filings (full text, EDGAR, viewer, sections), enforcement actions and investment advisers.", [
@@ -678,9 +690,9 @@ DASHBOARDS = [
     D("factors", "Factors & Styles", "funds",          # review G2: beside indices and ETFs, not under News & Research
         "Live factor, style and rotation views, plus Fama-French factor and portfolio returns.", [
         T("Live", rows=[[X("board", 16, 22, preset="us_factors"), X("perf_bars", 14, 22, preset="us_factors", period="YTD"), X("style_box", 10, 11)],
-                        [PERF("MTUM,QUAL,USMV,VLUE,IWM,SPY", "1Y", w=20, h=22, title="Normalized Performance: factor ETFs vs S&P 500"), W("yfinance/rrg/view", 20, 22)]]),
-        # Stage 3 3a: how the main assets move together, and their risk over the same window
-        T("Correlation & Risk", rows=[[X("correlation", 20, 18), W("x:risk_stats", 20, 18, wid="x_risk_stats")]]),
+                        [PERF("MTUM,QUAL,USMV,VLUE,IWM,SPY", "1Y", w=20, h=22, title="Normalized Performance: factor ETFs vs S&P 500"), W("yfinance/rrg/view", 20, 22)],
+                        # Stage 3 3a: how the main assets move together, and their risk over the same window (the former Correlation & Risk tab)
+                        [X("correlation", 20, 18), W("x:risk_stats", 20, 18, wid="x_risk_stats")]]),
         T("Fama-French", auto=["famafrench/factors", "famafrench/us_portfolio_returns", "famafrench/*"]),
     ]),
 ]

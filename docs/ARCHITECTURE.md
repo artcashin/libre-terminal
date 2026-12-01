@@ -80,8 +80,8 @@ ruff.toml                    static bug-check configuration for terminal/ and sc
 
 Counts from `--report`:
 
-- Default V5-only build: 28 dashboards, 120 tabs, 786 cards, 30 concept families, and 941/941 data functions placed, none by fallback.
-- With `--with-v4`: 825 cards (39 of them legacy) and 43 concept families across the same 120 tabs, with 1,002/1,002 functions placed.
+- Default V5-only build: 28 dashboards, 115 tabs, 768 cards, 30 concept families, and 941/941 data functions placed, none by fallback.
+- With `--with-v4`: 807 cards (39 of them legacy) and 43 concept families across the same 115 tabs, with 1,002/1,002 functions placed.
 
 Conventions:
 

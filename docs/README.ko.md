@@ -147,8 +147,8 @@ News 대시보드는 엄선된 시장 헤드라인(중복된 통신사 기사는
 
 | 영역 | 대시보드 및 주요 탭 |
 |---|---|
-| **개요** (Overview) | **Markets Summary**: 5개 수익률 기간의 크로스에셋 시세 보드, 지수·국채 선물, 관심종목, 정규화 성과, G10 국채 금리, 미국 주식 스타일 박스, 상승·하락 상위 종목, 지정학적 리스크, 해운 요충지, 뉴스, 일정 |
-| **주식** (Equities) | **Company** (개요, 재무제표, 추정치 및 8-K 보도자료, 피어 및 동종기업 비교(Comps), 밸류에이션 밴드를 포함한 성장률·재무비율, 지분 구조 및 내부자, 배당, SEC 공시, 공매도 및 다크풀, 옵션), **Screeners & Movers**, **Calendars & Events**, **Canada (TMX)**, **Nordics (Nasdaq Nordic)** |
+| **개요** (Overview) | **Markets Summary**: 5개 수익률 기간의 크로스에셋 시세 보드, 지수·국채 선물, 관심종목, 정규화 성과, G10 국채 금리, 미국 주식 스타일 박스, 상승·하락 상위 종목, 지정학적 리스크, 해운 요충지, 뉴스, 일정, **Calendars & Events** |
+| **주식** (Equities) | **Company** (개요, 재무제표, 추정치 및 8-K 보도자료, 피어 및 동종기업 비교(Comps), 밸류에이션 밴드를 포함한 성장률·재무비율, 지분 구조 및 내부자, 배당, SEC 공시, 공매도 및 다크풀, 옵션), **Screeners & Movers**, **Canada (TMX)**, **Nordics (Nasdaq Nordic)** |
 | **지수, ETF, 팩터** (Indices, ETFs & Factors) | **Indices** (세계 지수 보드, 구성종목, Shiller CAPE를 포함해 1871년까지 거슬러 올라가는 S&P 500 밸류에이션 배수, VIX 선물 곡선), **ETFs & Mutual Funds** (보유종목, 익스포저, 섹터 비중, N-PORT 공시, 두 펀드 간 보유종목 중복도), **Factors & Styles** (팩터 보드, 상대 회전 그래프(RRG), 크로스에셋 상관관계 및 리스크 통계, Fama-French 팩터) |
 | **금리 및 신용** (Rates & Credit) | **Rates & Curves** (글로벌 국채 금리, 국가별, 미국, 유로존, 단기자금시장, CFTC 스왑 및 OIS, 정책금리 기대, FOMC 문서), **Credit** (OAS 스프레드, CFTC CDS 지수, 사모신용 및 BDC, 기업 부채, 은행 대출 서베이 및 스트레스, FINRA TRACE 채권 조회, 발행사 수익률 곡선, 채권 가격 계산기, 부채 만기 도래 구조), **Government Finance** (국가부채, 재무부 현금 잔고, 국채 입찰, 연준 대차대조표, 프라이머리 딜러 결제 불이행(Fails)) |
 | **파생상품** (Derivatives) | **Equity Options** (옵션 체인, 통계, 기간구조, IV 스마일, 3D 곡면, 감마 익스포저 및 맥스 페인, 변동성 콘, 스트래들, 스트랭글, 스프레드, 손익 구조), **Futures & Positioning** (최근월물 보드, VIX 기간구조, 연방기금 내재 정책금리, WTI 곡선, 가격 추이, S&P 500·Nasdaq·국채·통화 선물의 CFTC 포지션 보고서(COT)) |

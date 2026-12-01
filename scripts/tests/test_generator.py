@@ -136,8 +136,10 @@ else:
     check(not rep_nov4["missing"] and not rep_nov4["fallback"], "V5-only build covers all V5+X functions with zero fallback")
     check(all(d["tabs"] and d["tabs"][0]["items"] for d in no_v4["dashboards"]), "every dashboard has a non-empty landing tab in V5-only build")
     scr_nov4 = next(d["tabs"][0] for d in no_v4["dashboards"] if d["id"] == "d:eq-screen")
-    check({i["widgetId"] for i in scr_nov4["items"]} == {"yfinance_screener_builder_obb", "equity_screener_yfinance_obb"},
-          "Screeners & Movers landing tab falls back to V5 Yahoo screener + builder")
+    check(scr_nov4["id"] == "screener-movers"
+          and {i["widgetId"] for i in scr_nov4["items"] if not i["widgetId"].startswith(("equity_discovery_", "equity_market_snapshots_"))}
+          == {"nasdaq_markets_movers_nasdaq_obb", "yfinance_screener_builder_obb", "equity_screener_yfinance_obb"},
+          "Screeners & Movers landing tab: Nasdaq movers, then the screener falling back to V5 Yahoo screener + builder")
     etf_nov4 = next(d["tabs"][0] for d in no_v4["dashboards"] if d["id"] == "d:etfs")
     check(len(etf_nov4["items"]) >= 7 and all(not i.get("needsKey") for i in etf_nov4["items"]),
           "ETFs & Mutual Funds landing tab stays complete and keyless in V5-only build")
@@ -194,7 +196,7 @@ else:
     check(ix.pick("sec/standardized_statement", wid="sec_income_statement_facts_sec_obb") == ("v5", "sec_income_statement_facts_sec_obb"), "Index.pick exact wid match")
     check(ix.pick("sec/standardized_statement", wid="nonexistent_widget") is None, "Index.pick returns None on unknown wid (no fallback)")
     # Stage 3 T1-1/T1-2: U.S. movers from Nasdaq (V5 has no Yahoo losers / most active); Bond Lookup cards linked by Issuer and Bond
-    mov = next(t for d in dashes if d["id"] == "d:eq-screen" for t in d["tabs"] if t["id"] == "movers")
+    mov = next(t for d in dashes if d["id"] == "d:eq-screen" for t in d["tabs"] if t["id"] == "screener-movers")
     cats = [it["params"].get("category") for it in mov["items"] if it["widgetId"] == "nasdaq_markets_movers_nasdaq_obb"][:3]
     check(cats == ["most_advanced", "most_declined", "most_active_share_volume"], f"Movers: Nasdaq gainers, losers, most active: {cats}")
     cr = next(d for d in dashes if d["id"] == "d:credit")
@@ -204,14 +206,17 @@ else:
           f"Bond Lookup: table and curve share Issuer, history follows Bond: {g}")
     bond = next(x for x in cr["groups"] if x["name"] == "Bond")
     check(bond["paramName"] == "cusip" and bond.get("resetWith") == "Issuer" and "Click a CUSIP" in bond.get("prompt", ""), "Bond group: reset by Issuer, prompt until a bond is clicked")
-    # Company > Estimates: duplicate Analyst consensus (already on Overview #3) gives way to Nasdaq extended consensus; Yahoo EPS revisions stays at #6
+    # Company > Estimates: duplicate Analyst consensus (already on Overview #3) gives way to Nasdaq extended consensus; Yahoo EPS revisions
+    # after it; Reported EPS history (moved from Dividends & Events, layout review 1.2) is card #3, next to EPS surprise history
     co_est = next(t for d in dashes if d["id"] == "d:eq-company" for t in d["tabs"] if t["name"] == "Estimates")
     est_items = co_est["items"]
-    check(len(est_items) == 8, f"Company > Estimates keeps 8 cards ({len(est_items)})")
-    check(est_items[5]["widgetId"] == "x_consensus" and est_items[5].get("params", {}).get("source") == "nasdaq",
-          f"Company > Estimates card #5 is the Nasdaq extended consensus ({est_items[5]['widgetId']}, {est_items[5].get('params')})")
-    check(est_items[6]["widgetId"] == "yfinance_estimates_eps_revisions_yfinance_obb",
-          f"Company > Estimates card #6 keeps Yahoo EPS revisions ({est_items[6]['widgetId']})")
+    check(len(est_items) == 9, f"Company > Estimates holds 9 cards ({len(est_items)})")
+    check(est_items[3]["widgetId"] == "equity_fundamental_historical_eps_yfinance_obb" and est_items[3]["uid"] == "estimates-3",
+          f"Company > Estimates card #3 is Reported EPS history ({est_items[3]['widgetId']}, {est_items[3]['uid']})")
+    check(est_items[6]["widgetId"] == "x_consensus" and est_items[6].get("params", {}).get("source") == "nasdaq",
+          f"Company > Estimates card #6 is the Nasdaq extended consensus ({est_items[6]['widgetId']}, {est_items[6].get('params')})")
+    check(est_items[7]["widgetId"] == "yfinance_estimates_eps_revisions_yfinance_obb",
+          f"Company > Estimates card #7 keeps Yahoo EPS revisions ({est_items[7]['widgetId']})")
     est_lib = next((it for it in est_items if it.get("title") == "More estimates"), None)
     check(est_lib is not None, "More estimates library card stays on Company > Estimates")
     co_fil = next(t for d in dashes if d["id"] == "d:eq-company" for t in d["tabs"] if t["id"] == "filings-sec-data")
@@ -291,6 +296,67 @@ else:
           and {it["widgetId"] for it in nport} == {"x_etf_overlap", "sec_nport_fund_metrics_sec_obb", "etf_nport_disclosure_sec_obb"},
           "d:etfs > Fund Filings (N-PORT): all 3 cards linked to Symbol")
 
+    # layout review 1.3 (built): merged tabs hold their cards, dropped duplicates are gone, moved cards sit in their new place
+    def _tab(did, tid, build_out=None):
+        return next((t for d in (build_out or out)["dashboards"] if d["id"] == did for t in d["tabs"] if t["id"] == tid), None)
+
+    def _wids(t):
+        return [it["widgetId"] for it in (t or {}).get("items", [])]
+
+    check(sum(len(d["tabs"]) for d in dashes) == 115, f"115 built tabs (one long tab splits in two) ({sum(len(d['tabs']) for d in dashes)})")
+    check(next(d for d in dashes if d["id"] == "d:eq-calendar").get("section") == "overview"
+          and [d["id"] for d in dashes].index("d:eq-calendar") == [d["id"] for d in dashes].index("d:markets") + 1,
+          "built: Calendars & Events is in Overview right after Markets Summary")
+    _fin = _wids(_tab("d:eq-company", "financials"))
+    check(_fin[:4] == ["equity_fundamental_income_yfinance_obb", "equity_fundamental_balance_yfinance_obb", "equity_fundamental_cash_yfinance_obb",
+                       "sec_segment_revenue_sec_obb"], f"Company > Financials: statements, then segment revenue as the 4th card ({_fin[:4]})")
+    _est = _wids(_tab("d:eq-company", "estimates"))
+    check("equity_fundamental_historical_eps_yfinance_obb" in _est and _est.index("equity_fundamental_historical_eps_yfinance_obb") == _est.index("x_earnings_history") + 1,
+          f"Company > Estimates: Reported EPS history right after EPS surprise history ({_est})")
+    check(sum(1 for d in dashes for t in d["tabs"] for w in _wids(t) if w == "equity_fundamental_historical_eps_yfinance_obb") == 1
+          and "equity_fundamental_historical_eps_yfinance_obb" not in _wids(_tab("d:eq-company", "dividends-events")),
+          "Reported EPS history is placed once (moved, not copied, from Dividends & Events)")
+    _sm = _tab("d:eq-screen", "screener-movers")
+    check([it["params"].get("category") for it in _sm["items"][:3]] == ["most_advanced", "most_declined", "most_active_share_volume"]
+          and _wids(_sm)[3:5] == ["yfinance_screener_builder_obb", "equity_screener_finviz_obb"],
+          f"Screener & Movers: gainers, losers, most active on top, then the screener builder and screener ({_wids(_sm)[:5]})")
+    check("nasdaq_markets_movers_nasdaq_obb" not in [w for t in next(d for d in dashes if d["id"] == "d:markets")["tabs"] for w in _wids(t)],
+          "Markets Summary no longer repeats the movers trio")
+    check(_wids(_tab("d:markets", "news-calendar")) == ["x_news", "economy_calendar_nasdaq_obb"], "Markets Summary > News & Calendar: monitor and economic calendar only")
+    _mk_eq = _tab("d:markets", "equities")
+    check([(it["widgetId"], it["params"].get("preset")) for it in _mk_eq["items"][:3]] == [("x_board", "global_indices"), ("x_perf_bars", "us_sectors"), ("x_board", "volatility")]
+          and "themes" not in [it["params"].get("preset") for it in _mk_eq["items"]]
+          and max(it["y"] + it["h"] for it in _mk_eq["items"]) <= 60, "Markets Summary > Equities: indices, sector ranking, volatility first; no themes; <= 60 rows")
+    _mk_ov = _tab("d:markets", "overview")
+    check("yfinance_tv_widget_obb" not in _wids(_mk_ov) and "fixed_income" not in [it["params"].get("preset") for it in _mk_ov["items"]]
+          and max(it["y"] + it["h"] for it in _mk_ov["items"]) < 98, "Markets Summary > Overview: no chart embed or fixed-income board; shorter than before")
+    check([it["params"].get("preset") or it["widgetId"] for it in _tab("d:markets", "rates-credit")["items"]]
+          == ["x_global_yields", "x_policy_rates", "fixed_income", "credit_spreads", "treasury_yields", "x_cds_indices"],
+          "Markets Summary > Rates & Credit: glance cards only")
+    check(not {"x_fx_moves", "x_crypto_vol"} & set(_wids(_tab("d:markets", "fx-commodities-crypto"))), "Markets Summary > FX, Commodities & Crypto: deep cards out")
+    _rk = [it["params"].get("preset") or it["widgetId"] for it in _tab("d:markets", "risk-geopolitics")["items"]]
+    check("chokepoint_tankers" not in _rk and "x_gpr_table" not in _rk and {"risk_monitor", "gpr_daily", "x_chokepoints"} <= set(_rk),
+          f"Markets Summary > Risk & Geopolitics: monitor, GPR, chokepoints kept; tankers and GPR by country out ({_rk})")
+    check(_wids(_tab("d:eq-nordic", "market"))[-2:] == ["nasdaq_nordic_holidays_nasdaq_obb", "nasdaq_nordic_trading_hours_nasdaq_obb"],
+          "Nordics > Market ends with holidays and trading hours")
+    check(_wids(_tab("d:factors", "live"))[-2:] == ["x_correlation", "x_risk_stats"], "Factors > Live ends with correlation and risk")
+    check({"nasdaq_nordic_news_nasdaq_obb", "x_news", "news_company_yfinance_obb"} <= set(_wids(_tab("d:news", "company-regional"))),
+          "News > Company & Regional holds company news, raw feeds and the regional feeds")
+    _dc = [it["params"].get("preset") for it in _tab("d:govfin", "debt-cash")["items"]]
+    check("trade_uncertainty" not in _dc and "ustreasury_bulletin_us_treasury_obb" in _wids(_tab("d:govfin", "debt-cash")),
+          "Government Finance > Debt & Cash: trade policy uncertainty left to Trade & Shipping")
+    _cs = [it["params"].get("preset") or it["widgetId"] for it in _tab("d:credit", "spreads")["items"]]
+    check(_cs[:4] == ["credit_spreads", "ig_by_rating", "hy_by_rating", "x_cds_indices"] and _cs.index("fixed_income") > _cs.index("credit_regions"),
+          f"Credit > Spreads opens on option-adjusted spreads and CDS; credit ETFs after ({_cs[:8]})")
+    _val = _wids(_tab("d:indices", "valuation"))
+    check(_val[0] == "x_sp500_multiples" and "economy_share_price_index_oecd_obb" not in _val, f"Indices > Valuation: S&P 500 multiples first, no OECD share prices ({_val})")
+    check("ecb_eligible_assets_ecb_obb" not in _wids(_tab("d:rates", "euro-area")), "Rates > Euro Area: ECB eligible assets left to Money & Banking")
+    check(not {"economy_survey_bls_search_bls_obb", "economy_survey_bls_series_bls_obb"} & set(_wids(_tab("d:macro-us", "business-surveys"))),
+          "U.S. Economy > Business Surveys: BLS explorers left to Data Explorers")
+    _gs = [it["params"].get("preset") or it["widgetId"] for it in _tab("d:energy", "global-supply-geopolitics")["items"]]
+    check(_gs[:4] == ["oil_producers", "world_oil_balance", "chokepoint_tankers", "x_chokepoints"],
+          f"Energy > Global Supply: oil production and balance first, tankers, then the chokepoint monitor ({_gs[:4]})")
+
 import dashboards as db_pkg  # noqa: E402
 from dashboards import layouts as db_layouts, overrides as db_overrides  # noqa: E402
 
@@ -301,6 +367,48 @@ for _sym in ("CONCEPTS", "DASHBOARDS", "Index", "LAST_REPORT", "OPT_LABELS", "RE
     check(hasattr(bd, _sym), f"W9: build_dashboards exports {_sym}")
 check(db_pkg.CONCEPTS is db_overrides.CONCEPTS and db_pkg.DASHBOARDS is db_layouts.DASHBOARDS,
       "W9: dashboards package __init__ re-exports overrides and layouts")
+
+
+# ---- layout review 1.3 (spec level, no catalog needed): sections, tab order, merged tabs and their renamed ids
+_spec = {d["id"]: d for d in bd.DASHBOARDS}
+_order = [d["id"] for d in bd.DASHBOARDS]
+check(_spec["eq-calendar"]["section"] == "overview" and _order.index("eq-calendar") == _order.index("markets") + 1
+      and [d["id"] for d in bd.DASHBOARDS if d["section"] == "overview"] == ["markets", "eq-calendar"],
+      "Calendars & Events sits in Overview, second after Markets Summary (id eq-calendar kept)")
+
+
+def _tids(did):
+    return [bd.slug(t["name"]) for t in _spec[did]["tabs"]]
+
+
+check(_tids("eq-company") == ["overview", "price-peers", "financials", "growth-ratios", "estimates", "ownership-insiders", "shorts-dark-pool",
+                              "dividends-events", "options", "filings-sec-data"], f"Company tabs in analyst order, Segments merged ({_tids('eq-company')})")
+check(_tids("eq-screen") == ["screener-movers", "sectors-industries", "themes", "lookup-reference"], f"Screeners & Movers: Screener & Movers first ({_tids('eq-screen')})")
+check(_tids("eq-nordic") == ["market", "company", "rates-derivatives"], f"Nordics: Reference merged into Market ({_tids('eq-nordic')})")
+check(_tids("news") == ["markets", "company-regional"], f"News: Company & Regional ({_tids('news')})")
+check(_tids("factors") == ["live", "fama-french"], f"Factors & Styles: Correlation & Risk merged into Live ({_tids('factors')})")
+check(_tids("govfin") == ["debt-cash", "auctions", "fed-holdings-primary-dealers"], f"Government Finance: Fed Holdings & Primary Dealers ({_tids('govfin')})")
+_ren_new = {"eq-company": {"segments-kpis": "financials"}, "eq-screen": {"screener": "screener-movers", "movers": "screener-movers"},
+            "eq-nordic": {"reference": "market"}, "news": {"company-world": "company-regional", "regional": "company-regional"},
+            "factors": {"correlation-risk": "live"}, "govfin": {"fed-balance-sheet-dealers": "fed-holdings-primary-dealers"}}
+for _did, _m in _ren_new.items():
+    for _old, _new in _m.items():
+        check(bd.RENAMED_TABS.get(_did, {}).get(_old) == _new and _new in _tids(_did) and _old not in _tids(_did),
+              f"{_did}: renamed tab {_old} -> {_new} (old id no longer built)")
+for _did, _m in bd.RENAMED_TABS.items():
+    check(not set(_m) & set(_m.values()), f"{_did}: a renamed-tab target is never itself an old id ({sorted(set(_m) & set(_m.values()))})")
+    check(not set(_m) & set(_tids(_did)), f"{_did}: no built tab reuses an old renamed id ({sorted(set(_m) & set(_tids(_did)))})")
+check(sum(len(d["tabs"]) for d in bd.DASHBOARDS) == 114, f"114 tab definitions after the layout review merges ({sum(len(d['tabs']) for d in bd.DASHBOARDS)})")
+_gov, _spd = _spec["govfin"]["desc"], _spec["spending"]["desc"]
+check("Federal Spending" in _gov and "Government Finance" in _spd, "Government Finance and Federal Spending descriptions point to each other")
+for _ep, _t in (("index/available", "Available indices"), ("nasdaq/markets/status", "Market status and trading hours"), ("sec/schema_files", "SEC XBRL schema files"),
+                ("yfinance/search", "Symbol search"), ("yfinance/private_companies", "Private companies"), ("yfinance/ownership/major", "Major holders"),
+                ("yfinance/ownership/mutual_fund", "Mutual-fund holders"), ("equity/fundamental/metrics", "Key metrics"), ("commodity/price/spot", "Commodity spot prices"),
+                ("tmx/markets/trades", "Recent trades (TMX)"), ("ustreasury/award", "Award detail"), ("nasdaq/nordic/news", "Nasdaq Nordic news"),
+                ("famafrench/factors", "Fama-French factors"), ("famafrench/breakpoints", "Fama-French breakpoints"), ("ustreasury/bulletin", "Treasury Bulletin"),
+                ("nasdaq/nordic/knocked_out", "Knocked-out leverage instruments"), ("economy/fred_search", "FRED search"),
+                ("derivatives/futures/instruments", "Futures contract list"), ("equity/ownership/form_13f", "Form 13F (by filer)")):
+    check(bd.TITLES.get(_ep) == _t, f"card title for {_ep}: {_t!r} ({bd.TITLES.get(_ep)!r})")
 
 
 # ---- gatekeeper P2: V5 not answering -> one plain line and exit 1, never a traceback (launcher shows the last line)

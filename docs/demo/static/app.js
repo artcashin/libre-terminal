@@ -631,6 +631,129 @@
   }
   T.migrateOverrides = migrateOverrides;
 
+  var UID_PREFS = ["cardview", "srcsel", "viewsel", "colsel", "libsel"];
+  function cmpRev(a, b) {
+    var x = String(a).split("."), y = String(b).split(".");
+    for (var i = 0; i < Math.max(x.length, y.length); i++) {
+      var p = parseInt(x[i] || "0", 10) || 0, q = parseInt(y[i] || "0", 10) || 0;
+      if (p !== q) return p < q ? -1 : 1;
+    }
+    return 0;
+  }
+  /** Saved per-card preferences or card overrides on any built-in dashboard (keyed by card id). */
+  function hasUidPrefs() {
+    var st = S.state;
+    if (UID_PREFS.some(function (pk) {
+      return st[pk] && Object.keys(st[pk]).some(function (id) { return id.indexOf("d:") === 0 && st[pk][id] && Object.keys(st[pk][id]).length; });
+    })) return true;
+    return Object.keys(st.dashboards || {}).some(function (id) {
+      var ovs = id.indexOf("d:") === 0 && st.dashboards[id] && st.dashboards[id].overrides;
+      return !!ovs && Object.keys(ovs).some(function (tid) { var t = ovs[tid]; return t && ((t.hidden || []).length || Object.keys(t.cards || {}).length); });
+    });
+  }
+  /** One release's moves on one built-in dashboard, all at once: a card's preferences follow it (never onto a card id
+   *  that already holds some) or are dropped with it. Ids of cards the user added are never touched. */
+  function remapDashUids(id, tpl, map, out) {
+    var st = S.state, d = st.dashboards && st.dashboards[id], ovs = d && d.mode === "overrides" ? d.overrides || {} : null;
+    var added = {}, tabOf = {}, m = {};
+    Object.keys(ovs || {}).forEach(function (tid) { ((ovs[tid] && ovs[tid].added) || []).forEach(function (it) { if (it && it.uid) added[it.uid] = 1; }); });
+    (tpl.tabs || []).forEach(function (t) { (t.items || []).forEach(function (it) { tabOf[it.uid] = t.id; }); });
+    Object.keys(map).forEach(function (u) {
+      var to = map[u];
+      if (added[u]) return;
+      m[u] = to == null || added[to] ? null : String(to);       // never onto a card the user added: dropped instead
+    });
+    if (!Object.keys(m).length) return;
+    UID_PREFS.forEach(function (pk) {
+      var bag = st[pk] && st[pk][id];
+      if (!bag || typeof bag !== "object") return;
+      var next = {}, hit = false;
+      Object.keys(bag).forEach(function (u) { if (!hasOwn(m, u)) next[u] = bag[u]; else hit = true; });
+      if (!hit) return;
+      Object.keys(m).forEach(function (u) {
+        if (!hasOwn(bag, u)) return;
+        if (m[u] !== null && !hasOwn(next, m[u])) { next[m[u]] = bag[u]; out.moved++; } else out.dropped++;
+      });
+      if (Object.keys(next).length) st[pk][id] = next; else delete st[pk][id];
+      out.changed = true;
+    });
+    if (!ovs) return;
+    var hid = {}, cards = {}, touched = false;
+    Object.keys(ovs).forEach(function (tid) {
+      var t = ovs[tid];
+      if (!t) return;
+      hid[tid] = (t.hidden || []).filter(function (u) { return !hasOwn(m, u); });
+      cards[tid] = {};
+      Object.keys(t.cards || {}).forEach(function (u) { if (!hasOwn(m, u)) cards[tid][u] = t.cards[u]; });
+    });
+    Object.keys(ovs).forEach(function (tid) {
+      var t = ovs[tid];
+      if (!t) return;
+      (t.hidden || []).forEach(function (u) {
+        if (!hasOwn(m, u)) return;
+        touched = true;
+        if (m[u] === null) { out.dropped++; return; }
+        var tt = tabOf[m[u]] || tid, list = hid[tt] = hid[tt] || [];
+        if (list.indexOf(m[u]) < 0) list.push(m[u]);
+        out.moved++;
+      });
+      Object.keys(t.cards || {}).forEach(function (u) {
+        if (!hasOwn(m, u)) return;
+        touched = true;
+        var tt = m[u] === null ? null : tabOf[m[u]] || tid, bag = tt && (cards[tt] = cards[tt] || {});
+        if (!tt || hasOwn(bag, m[u])) { out.dropped++; return; }
+        var co = cloneVal(t.cards[u]);
+        if (tt !== tid) { delete co.x; delete co.y; }             // a place on another tab means nothing here
+        if (!Object.keys(co).some(function (k) { return k !== "sig"; })) { out.dropped++; return; }   // nothing left: no edit on that tab
+        bag[m[u]] = co;
+        out.moved++;
+      });
+    });
+    if (!touched) return;
+    out.changed = true;
+    Object.keys(Object.assign({}, hid, cards)).forEach(function (tid) {
+      var t = ovs[tid] || (ovs[tid] = {});
+      if (hid[tid] && hid[tid].length) t.hidden = hid[tid]; else delete t.hidden;
+      if (cards[tid] && Object.keys(cards[tid]).length) t.cards = cards[tid]; else delete t.cards;
+      if (!Object.keys(t).length) delete ovs[tid];
+    });
+    d.overrides = ovs;
+    if (!Object.keys(ovs).length) delete d.overrides;
+    if (!d.overrides && !(d.tabs || []).length && !(d.hiddenTabs || []).length) delete st.dashboards[id];
+  }
+  /**
+   * Once per release: built-in cards a release moved (or removed) take their saved per-card preferences and hidden marks
+   * along (or drop them), so they never land on the card that now has the old id. state.uidrev records the last release
+   * applied; a new state starts at the current one. `converted` = built-in dashboards whose old full copy the v3->v4 move
+   * just rebuilt on today's ids (skipped: their picks already sit on current ids). Changes no layout, never marks a tab edited.
+   */
+  function applyUidMoves(converted) {
+    var out = { applied: [], moved: 0, dropped: 0, changed: false, save: false };
+    var rev = S.layoutRev, st = S.state, from = st.uidrev;
+    if (!rev || (from != null && cmpRev(from, rev) >= 0)) return out;
+    var has = hasUidPrefs();
+    if (from == null && !has) { st.uidrev = rev; return out; }
+    converted = converted || {};
+    var revs = [];
+    S.generated.forEach(function (tpl) {
+      (tpl.moved || []).forEach(function (e) {
+        if (Array.isArray(e) && (from == null || cmpRev(e[0], from) > 0) && cmpRev(e[0], rev) <= 0 && revs.indexOf(e[0]) < 0) revs.push(e[0]);
+      });
+    });
+    revs.sort(cmpRev);
+    revs.forEach(function (r) {
+      S.generated.forEach(function (tpl) {
+        if (String(tpl.id).indexOf("d:") !== 0 || converted[tpl.id]) return;
+        (tpl.moved || []).forEach(function (e) { if (Array.isArray(e) && e[0] === r && e[1]) remapDashUids(tpl.id, tpl, e[1], out); });
+      });
+      out.applied.push(r);
+    });
+    st.uidrev = rev;
+    out.save = true;
+    return out;
+  }
+  T.applyUidMoves = applyUidMoves;
+
   /**
    * Built-in dashboard + the user's overrides (or legacy saved copy): shipped cards and fixes flow through while
    * per-card overrides, hidden cards, added cards and user tabs are applied on top.
@@ -1710,13 +1833,13 @@
     add("VAL MULT GR", "d:eq-company", "growth-ratios", "Symbol", "Valuation bands & ROIC", "Company › Growth & Ratios");
     add("HDS OWN MGMT INS", "d:eq-company", "ownership-insiders", "Symbol", "Ownership & insiders", "Company › Ownership & Insiders");
     add("DVD EVTS CAL", "d:eq-company", "dividends-events", "Symbol", "Dividends & events", "Company › Dividends & Events");
-    add("SEG KPI", "d:eq-company", "segments-kpis", "Symbol", "Segments & KPIs", "Company › Segments & KPIs");
+    add("SEG KPI", "d:eq-company", "financials", "Symbol", "Financials, segments & KPIs", "Company › Financials");
     add("FIL SEC", "d:eq-company", "filings-sec-data", "Symbol", "Filings & SEC data", "Company › Filings & SEC Data");
     add("SI SHORT FTD", "d:eq-company", "shorts-dark-pool", "Symbol", "Shorts & dark pool", "Company › Shorts & Dark Pool");
     add("OMON OPT", "d:options", "chain", "Symbol", "Option chain", "Options › Chain");
     add("OVME VOL GEX", "d:options", "volatility", "Symbol", "Options volatility & GEX", "Options › Volatility");
     add("G GP CHART", "d:markets", "chart", "Symbol", "Compare chart", "Markets Summary › Chart");
-    add("CN NEWS", "d:news", "company-world", "Symbol", "Company news", "News › Company & World");
+    add("CN NEWS", "d:news", "company-regional", "Symbol", "Company news", "News › Company & Regional");
     add("BND DDIS TRACE DEBT", "d:credit", "bond-lookup-trace", "Issuer", "Corporate bonds (TRACE)", "Credit › Bond Lookup");
     add("ETF HOLD", "d:etfs", "etf-profile", "Symbol", "ETF profile & holdings", "ETFs › Profile");
     add("BANK UBPR", "d:banking", "bank-lookup", "Bank", "Bank peer ratios (UBPR)", "Money & Banking › Bank Lookup");
@@ -1728,8 +1851,8 @@
     YCRV: ["d:rates", "global", "Global sovereign yield curves", "Rates & Curves › Global"],
     ECO: ["d:eq-calendar", "economic", "Economic calendar", "Calendars › Economic"],
     ECAL: ["d:eq-calendar", "corporate", "Corporate & earnings calendar", "Calendars › Corporate"],
-    MOST: ["d:eq-screen", "movers", "Market movers", "Screener › Movers"],
-    EQS: ["d:eq-screen", "screener", "Equity screener", "Screener › Screener"],
+    MOST: ["d:eq-screen", "screener-movers", "Market movers", "Screeners › Screener & Movers"],
+    EQS: ["d:eq-screen", "screener-movers", "Equity screener", "Screeners › Screener & Movers"],
     TRACE: ["d:credit", "bond-lookup-trace", "Corporate bond lookup (TRACE)", "Credit › Bond Lookup"],
     CDS: ["d:credit", "spreads", "Credit spreads & CDS indices", "Credit › Spreads"],
     COT: ["d:futures", "positioning-cot", "Futures COT positioning", "Futures › Positioning (COT)"],
@@ -2501,6 +2624,7 @@
       S.state.ui = S.state.ui || {}; S.state.ui.collapsed = S.state.ui.collapsed || {};
       if (!gr.ok) notice((gen && gen.detail) || "The built-in dashboards could not be loaded.");
       S.generated = gen.dashboards || [];
+      S.layoutRev = gen.layoutRev || "";            // the release whose card ids these dashboards use (see applyUidMoves)
       S.concepts = gen.concepts || {};
       S.columns = gen.columns || {};
       T.colSpec = function (wid) { return S.columns[wid] || null; };
@@ -2526,10 +2650,16 @@
       }
     }
     safely(function () {
+      var v0 = S.state.v || 0, converted = {};
+      if (v0 < 4) Object.keys(S.state.dashboards || {}).forEach(function (id) {
+        var d = S.state.dashboards[id];
+        if (id.indexOf("d:") === 0 && d && d.mode !== "overrides") converted[id] = 1;   // full copies migrateOverrides rebuilds
+      });
       var m = migrateViewPrefs();
       var m2 = migrateOverrides();
-      T.lastMigration = { viewPrefs: m, overrides: m2 };
-      if (m.released.length || m2.migrated.length || m2.released.length) saveNow();
+      var m3 = applyUidMoves(converted);
+      T.lastMigration = { viewPrefs: m, overrides: m2, uids: m3 };
+      if (m.released.length || m2.migrated.length || m2.released.length || m3.save) saveNow();
     });
     // The page is drawn at once from the dashboards; the terminal's own views (this server) come first, and each data
     // backend fills its cards as soon as it answers (status per backend in the sidebar). Remote backends start loading

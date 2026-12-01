@@ -110,7 +110,7 @@ def links(symbol="AAPL", **_):
             partial = partial or failed
             if bank:
                 out.append({"key": "bank", "label": "Bank", "dash": "d:banking", "tab": "bank-lookup", "group": "Bank", "value": bank})
-        out.append({"key": "news", "label": "News", "dash": "d:news", "tab": "company-world", "group": "Symbol", "value": sym})
+        out.append({"key": "news", "label": "News", "dash": "d:news", "tab": "company-regional", "group": "Symbol", "value": sym})
         return {"results": out, "name": name, "sources": SOURCES, "_partial": partial}
     got = C.cached_complete(("company_links", sym), 3600, run, short=300)
     return {k: v for k, v in got.items() if k != "_partial"}

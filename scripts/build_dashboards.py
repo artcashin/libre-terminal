@@ -93,6 +93,7 @@ from dashboards.overrides import (  # noqa: E402
     SIZES,
     FALLBACK,
 )
+from dashboards.moved import MOVED_UIDS, layout_rev, moved_for  # noqa: E402
 
 __all__ = [
     'PREF',
@@ -121,6 +122,7 @@ __all__ = [
     'MACRO_COUNTRIES',
     'SIZES',
     'FALLBACK',
+    'MOVED_UIDS',
     'W',
     'CURVE',
     'ECON_CAL',
@@ -609,6 +611,9 @@ def build(report=False):
             groups.append(g2)
         out.append({"id": "d:" + dash["id"], "name": dash["name"], "section": dash["section"], "description": dash["desc"], "source": "app", "groups": groups, "tabs": tabs, "_spec": dash,
                     "renamed": RENAMED_TABS.get(dash["id"], {})})
+        # the map describes the default (V5-only) build; with the legacy backend, cards are numbered differently: no remap
+        if not defs.get("v4") and moved_for(out[-1]["id"]):
+            out[-1]["moved"] = moved_for(out[-1]["id"])     # card ids a release moved or dropped: saved per-card preferences follow (app.js applyUidMoves)
 
     by_id = {d["id"]: d for d in out}
 
@@ -721,7 +726,8 @@ def build(report=False):
         if b != "x" and TITLES.get(ep):
             titles[w] = TITLES[ep]
     stamp = composite.mtl_time(time.time())                 # shown on Data status: Montreal time like every card
-    result = {"generated": stamp, "sections": [{"id": s, "name": n} for s, n in SECTIONS], "dashboards": out, "concepts": concepts, "columns": colspecs, "titles": titles,
+    # no release key either with the legacy backend: the page must not record 1.3 as applied on ids the map does not describe
+    result = {"generated": stamp, "layoutRev": "" if defs.get("v4") else layout_rev(), "sections": [{"id": s, "name": n} for s, n in SECTIONS], "dashboards": out, "concepts": concepts, "columns": colspecs, "titles": titles,
               "status": {"generated": stamp, "broken": broken_rows, "keys": keys}}
     local_paths.ensure()
     tmp = OUT.with_name(f"{OUT.name}.{os.getpid()}.tmp")

@@ -99,10 +99,13 @@ UNREGISTERED = {"sec/nport_disclosure", "federal_reserve/ny/central_bank_holding
 RENAMED_TABS = {
     # 2026-11 product pass: one-card and duplicate tabs merged into their neighbours
     "markets": {"crypto-volatility": "fx-commodities-crypto", "fx-commodities": "fx-commodities-crypto"},
-    "eq-company": {"news": "overview", "management-pay": "ownership-insiders", "filings": "filings-sec-data", "sec-statements": "filings-sec-data"},
-    "eq-screen": {"institutions-insiders": "lookup-reference"},
+    "eq-company": {"news": "overview", "management-pay": "ownership-insiders", "filings": "filings-sec-data", "sec-statements": "filings-sec-data",
+                   "segments-kpis": "financials"},
+    "eq-screen": {"institutions-insiders": "lookup-reference", "screener": "screener-movers", "movers": "screener-movers"},
+    "eq-nordic": {"reference": "market"},
     "indices": {"history-snapshots": "history-constituents", "constituents-sectors": "history-constituents", "documents": "history-constituents"},
     "credit": {"bank-lending": "lending-stress", "financial-stress": "lending-stress", "cds-index-trades": "spreads"},
+    "govfin": {"fed-balance-sheet-dealers": "fed-holdings-primary-dealers"},
     "options": {"market-wide-intrinio": "strategies"},
     "agri": {"farm-credit-fed": "usda-data-library"},
     "crypto": {"funding-volatility": "board", "reference": "indices-reference"},
@@ -113,7 +116,8 @@ RENAMED_TABS = {
     "trade": {"freight-shipping-stocks": "chokepoints"},
     "spending": {"spending": "spending-awards", "recipients": "spending-awards"},
     "filings": {"search": "search-read", "read": "search-read"},
-    "factors": {"rotation": "live"},
+    "factors": {"rotation": "live", "correlation-risk": "live"},
+    "news": {"company-world": "company-regional", "regional": "company-regional"},
 }
 
 # Lists that must open in their own order (whatever order the provider sends)
@@ -154,6 +158,14 @@ TITLES = {
     "fixedincome/government/yield_curve": "Government yield curve", "fixedincome/government/treasury_rates": "Treasury yields by maturity (%)",
     "fixedincome/government/tips_yields": "TIPS yields", "fixedincome/government/svensson_yield_curve": "Fitted Treasury curve (Svensson)",
     "fixedincome/government/treasury_prices": "Treasury prices", "ecb/key_interest_rates": "ECB key interest rates",
+    # layout review 1.6: generic backend names ("Status", "Spot", "Bulletin"...) read as noise in search results and card headers
+    "index/available": "Available indices", "nasdaq/markets/status": "Market status and trading hours", "sec/schema_files": "SEC XBRL schema files",
+    "yfinance/search": "Symbol search", "yfinance/private_companies": "Private companies", "yfinance/ownership/major": "Major holders",
+    "yfinance/ownership/mutual_fund": "Mutual-fund holders", "equity/fundamental/metrics": "Key metrics", "commodity/price/spot": "Commodity spot prices",
+    "tmx/markets/trades": "Recent trades (TMX)", "ustreasury/award": "Award detail", "nasdaq/nordic/news": "Nasdaq Nordic news",
+    "famafrench/factors": "Fama-French factors", "famafrench/breakpoints": "Fama-French breakpoints", "ustreasury/bulletin": "Treasury Bulletin",
+    "nasdaq/nordic/knocked_out": "Knocked-out leverage instruments", "economy/fred_search": "FRED search",
+    "derivatives/futures/instruments": "Futures contract list", "equity/ownership/form_13f": "Form 13F (by filer)",
 }
 
 # Provider pins where the generic preference picks a source that does not fit the dashboard.

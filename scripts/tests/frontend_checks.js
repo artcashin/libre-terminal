@@ -2115,9 +2115,9 @@ window.__fcPromise = (async function (T) {
     one("wei", "d:indices", "world-indices");
     one("TRACE", "d:credit", "bond-lookup-trace");
     one("COT", "d:futures", "positioning-cot");
-    one("MOST", "d:eq-screen", "movers");
+    one("MOST", "d:eq-screen", "screener-movers");
     one("ECO", "d:eq-calendar", "economic");
-    one("EQS", "d:eq-screen", "screener");
+    one("EQS", "d:eq-screen", "screener-movers");
     one("CDS", "d:credit", "spreads");
     one("YCRV", "d:rates", "global");
     ["us news", "high yield", "a g", "AAPL", "AAPL NOPE", "", "fed rate",
@@ -2189,6 +2189,92 @@ window.__fcPromise = (async function (T) {
       T.S.state = { v: 4, dashboards: {}, groups: {} };
       ok(T.pngAttribution() === true, "PNG footer is on with no ui state");
     } finally { T.S.state = keepS; T.S.stateBroken = keepBroken; T.saveState = keepSave; }
+  })();
+
+  // ---- a release that moves or drops built-in cards: saved per-card preferences follow the card or are dropped
+  (function () {
+    var keepSt = T.S.state, keepGen = T.S.generated, keepRev = T.S.layoutRev;
+    function tab(id, n) { var items = []; for (var i = 0; i < n; i++) items.push({ uid: id + "-" + i, widgetId: "w" + i, backend: "x", params: {} }); return { id: id, name: id, items: items }; }
+    try {
+      T.S.layoutRev = "1.3";
+      T.S.generated = [
+        { id: "d:a", tabs: [tab("t1", 6), tab("t2", 1)], moved: [["1.3", { "t1-0": "t1-1", "t1-1": "t1-0", "t1-2": null, "t1-3": "t2-0", "t1-4": null }]] },
+        { id: "d:b", tabs: [tab("x", 2)], moved: [["1.3", { "x-0": "x-1" }]] },
+        { id: "app:v5:demo", tabs: [tab("y", 2)], moved: [["1.3", { "y-0": "y-1" }]] }
+      ];
+      var fresh = function () {
+        return { v: 4, groups: {}, ui: { collapsed: {} },
+          srcsel: { "d:a": { "t1-0": "A", "t1-1": "B", "t1-2": "C", "t1-3": "D", "t1-4": "added", "t1-5": "keep" }, "d:b": { "x-0": "old", "x-1": "stay" },
+                    "app:v5:demo": { "y-0": "app" }, "u-k1": { "y-0": "user" } },
+          cardview: { "d:a": { "t1-3": { view: "chart" } } },
+          libsel: { "d:a": { "t1-2": "gone" } },
+          dashboards: { "d:a": { id: "d:a", mode: "overrides", overrides: {
+            t1: { hidden: ["t1-3", "t1-2"], cards: { "t1-0": { sig: "w0|", w: 10, x: 1, y: 2 }, "t1-3": { sig: "w3|", h: 9, x: 4, y: 5 } }, added: [{ uid: "t1-4", widgetId: "z" }] } } } } };
+      };
+      T.S.state = fresh();
+      var r = T.applyUidMoves(false), st = T.S.state;
+      ok(r.applied.join() === "1.3" && r.save && st.uidrev === "1.3", "uid moves: a state from before 1.3 gets the 1.3 moves and records the release");
+      ok(st.srcsel["d:a"]["t1-1"] === "A" && st.srcsel["d:a"]["t1-0"] === "B", "uid moves: swap A<->B moves both picks at once");
+      ok(st.srcsel["d:a"]["t2-0"] === "D" && !("t1-3" in st.srcsel["d:a"]) && st.cardview["d:a"]["t2-0"].view === "chart", "uid moves: a card moved to another tab takes its picks along");
+      ok(!("t1-2" in st.srcsel["d:a"]) && !st.libsel["d:a"], "uid moves: a removed card's picks are dropped (empty bag removed)");
+      ok(st.srcsel["d:a"]["t1-4"] === "added" && st.srcsel["d:a"]["t1-5"] === "keep", "uid moves: user-added card ids and unmoved cards are untouched");
+      ok(st.srcsel["d:b"]["x-1"] === "stay" && !("x-0" in st.srcsel["d:b"]), "uid moves: never overwrite a target that already holds a pick");
+      ok(st.srcsel["app:v5:demo"]["y-0"] === "app" && st.srcsel["u-k1"]["y-0"] === "user", "uid moves: only built-in d:* dashboards are remapped");
+      var ov = st.dashboards["d:a"].overrides;
+      ok(!ov.t1.hidden && ov.t2 && ov.t2.hidden.join() === "t2-0", "uid moves: hidden marks follow the card to its new tab, dropped with a removed card");
+      ok(ov.t1.cards["t1-1"] && ov.t1.cards["t1-1"].w === 10 && ov.t1.cards["t1-1"].x === 1 && !ov.t1.cards["t1-0"], "uid moves: a card override follows a same-tab move");
+      ok(ov.t2.cards["t2-0"].h === 9 && ov.t2.cards["t2-0"].x === undefined && !ov.t1.cards["t1-3"], "uid moves: an override moved to another tab drops its place");
+      ok(ov.t1.added.length === 1 && ov.t1.added[0].uid === "t1-4", "uid moves: added cards stay");
+      ok(JSON.stringify(st).indexOf("edited") < 0, "uid moves: nothing is marked edited");
+      var snap = JSON.stringify(st), r2 = T.applyUidMoves(false);
+      ok(!r2.applied.length && !r2.save && JSON.stringify(T.S.state) === snap, "uid moves: a second run changes nothing");
+
+      T.S.state = fresh(); T.S.state.uidrev = "1.3";
+      ok(!T.applyUidMoves(false).applied.length && T.S.state.srcsel["d:a"]["t1-0"] === "A", "uid moves: a state already at the release is left alone");
+      T.S.state = fresh(); T.S.state.uidrev = "1.4";
+      ok(!T.applyUidMoves(false).applied.length && T.S.state.uidrev === "1.4", "uid moves: a state from a newer release is left alone");
+      T.S.state = fresh();
+      var rm = T.applyUidMoves({ "d:a": 1 });
+      ok(rm.applied.join() === "1.3" && T.S.state.uidrev === "1.3" && T.S.state.srcsel["d:a"]["t1-0"] === "A" && T.S.state.srcsel["d:a"]["t1-3"] === "D"
+        && T.S.state.srcsel["d:b"]["x-1"] === "stay" && !("x-0" in T.S.state.srcsel["d:b"]),
+        "uid moves: a dashboard rebuilt by the v3 move keeps its picks; the others still get the release's moves");
+      T.S.state = fresh(); delete T.S.state.srcsel["d:b"]["x-1"];
+      T.applyUidMoves({ "d:a": 1 });
+      ok(T.S.state.srcsel["d:a"]["t1-0"] === "A" && T.S.state.srcsel["d:b"]["x-1"] === "old" && !("x-0" in T.S.state.srcsel["d:b"]), "uid moves: an unedited dashboard of a v3 state is remapped");
+
+      // a move onto an id a user-added card holds drops the pick; a place-only override moved to another tab leaves no edit
+      T.S.generated = [{ id: "d:c", tabs: [tab("p", 3), tab("q", 2)], moved: [["1.3", { "p-0": "p-2", "p-1": "q-1", "p-2": "p-0" }]] }];
+      T.S.state = { v: 4, groups: {}, srcsel: { "d:c": { "p-0": "A" } }, dashboards: { "d:c": { id: "d:c", mode: "overrides", overrides: {
+        p: { added: [{ uid: "p-2", widgetId: "z" }], cards: { "p-1": { sig: "w1|", x: 3, y: 4 } } } } } } };
+      T.applyUidMoves(null);
+      var oc = T.S.state.dashboards["d:c"] && T.S.state.dashboards["d:c"].overrides;
+      ok(!T.S.state.srcsel["d:c"] && oc && oc.p.added.length === 1, "uid moves: a pick whose target is a user-added card's id is dropped, the added card stays");
+      ok(!oc.q && !(oc.p.cards && oc.p.cards["p-1"]), "uid moves: a place-only override moved to another tab is dropped (no edit on that tab)");
+      // chain inside one release: A -> B, B -> C, C -> A
+      T.S.generated = [{ id: "d:e", tabs: [tab("r", 3)], moved: [["1.3", { "r-0": "r-1", "r-1": "r-2", "r-2": "r-0" }]] }];
+      T.S.state = { v: 4, dashboards: {}, srcsel: { "d:e": { "r-0": "A", "r-1": "B", "r-2": "C" } } };
+      T.applyUidMoves(null);
+      ok(JSON.stringify(T.S.state.srcsel["d:e"]) === JSON.stringify({ "r-1": "A", "r-2": "B", "r-0": "C" }), "uid moves: a rotation inside one release moves every pick once");
+      T.S.generated = [
+        { id: "d:a", tabs: [tab("t1", 6), tab("t2", 1)], moved: [["1.3", { "t1-0": "t1-1", "t1-1": "t1-0", "t1-2": null, "t1-3": "t2-0", "t1-4": null }]] },
+        { id: "d:b", tabs: [tab("x", 2)], moved: [["1.3", { "x-0": "x-1" }]] }
+      ];
+      T.S.state = { v: 4, dashboards: {}, groups: {}, ui: { collapsed: {} } };
+      var rf = T.applyUidMoves(false);
+      ok(!rf.applied.length && !rf.save && T.S.state.uidrev === "1.3", "uid moves: a new state starts at the current release without a save");
+
+      // two releases, applied in order: 1.3 moves t1-0 -> t1-1, 1.4 moves t1-1 -> t1-2
+      T.S.layoutRev = "1.4";
+      T.S.generated = [{ id: "d:a", tabs: [tab("t1", 3)], moved: [["1.3", { "t1-0": "t1-1", "t1-1": null }], ["1.4", { "t1-1": "t1-2" }]] }];
+      T.S.state = { v: 4, dashboards: {}, srcsel: { "d:a": { "t1-0": "A", "t1-1": "B" } } };
+      var rr = T.applyUidMoves(false);
+      ok(rr.applied.join() === "1.3,1.4" && JSON.stringify(T.S.state.srcsel["d:a"]) === '{"t1-2":"A"}' && T.S.state.uidrev === "1.4", "uid moves: releases apply in order");
+      T.S.state = { v: 4, dashboards: {}, uidrev: "1.3", srcsel: { "d:a": { "t1-0": "A", "t1-1": "B" } } };
+      ok(T.applyUidMoves(false).applied.join() === "1.4" && JSON.stringify(T.S.state.srcsel["d:a"]) === '{"t1-0":"A","t1-2":"B"}', "uid moves: only releases after the recorded one apply");
+      T.S.layoutRev = "";
+      T.S.state = { v: 4, dashboards: {}, srcsel: { "d:a": { "t1-0": "A" } } };
+      ok(!T.applyUidMoves(false).save && T.S.state.uidrev === undefined, "uid moves: dashboards without a layout release change nothing");
+    } finally { T.S.state = keepSt; T.S.generated = keepGen; T.S.layoutRev = keepRev; }
   })();
 
   // ---- feedback and report-a-wrong-number links in the sidebar
