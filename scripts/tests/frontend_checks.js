@@ -2090,6 +2090,116 @@ window.__fcPromise = (async function (T) {
     }
   })();
 
+  // ---- mnemonic commands in the Go-To box: <TICKER> <CODE> and standalone codes
+  (function () {
+    var at = function (q, dash, tab, group, value) {
+      var m = T.parseMnemonic(q);
+      ok(m && m.cmd === true && m.jump && m.jump.dash === dash && m.jump.tab === tab && m.jump.group === group && m.jump.value === value && m.remember === value,
+        "mnemonic " + q + " -> " + dash + " / " + tab + " / " + group + " = " + value);
+    };
+    at("NVDA FA", "d:eq-company", "financials", "Symbol", "NVDA");
+    at("aapl ern", "d:eq-company", "estimates", "Symbol", "AAPL");
+    at("SAP.DE rv", "d:eq-company", "price-peers", "Symbol", "SAP.DE");
+    at("BRK-B OMON", "d:options", "chain", "Symbol", "BRK-B");
+    at("JPM BND", "d:credit", "bond-lookup-trace", "Issuer", "JPM");
+    at("SPY G", "d:markets", "chart", "Symbol", "SPY");
+    at("BTC-USD G", "d:markets", "chart", "Symbol", "BTC-USD");
+    at("7203.T val", "d:eq-company", "growth-ratios", "Symbol", "7203.T");
+    at("JPM BANK", "d:banking", "bank-lookup", "Bank", "JPM");
+    ok(T.parseMnemonic("NVDA FA").label === "NVDA FA" && T.parseMnemonic("NVDA FA").kind === "Command", "mnemonic label and kind");
+    var one = function (q, dash, tab) {
+      var m = T.parseMnemonic(q);
+      ok(m && m.cmd === true && !m.jump && m.dash === dash && m.tab === tab && m.label === q.toUpperCase(), "standalone " + q + " -> " + dash + " / " + tab);
+    };
+    one("WIRP", "d:rates", "policy-expectations");
+    one("wei", "d:indices", "world-indices");
+    one("TRACE", "d:credit", "bond-lookup-trace");
+    one("COT", "d:futures", "positioning-cot");
+    one("MOST", "d:eq-screen", "movers");
+    one("ECO", "d:eq-calendar", "economic");
+    one("EQS", "d:eq-screen", "screener");
+    one("CDS", "d:credit", "spreads");
+    one("YCRV", "d:rates", "global");
+    ["us news", "high yield", "a g", "AAPL", "AAPL NOPE", "", "fed rate",
+      "corporate debt", "compare chart", "crypto news", "central bank", "gold etf", "NRG"].forEach(function (q) {
+      ok(T.parseMnemonic(q) === null, "not a mnemonic: \"" + q + "\"");
+    });
+    // jumping into d:banking from another dashboard triggers Bank -> RSSD sync even when Bank was written before openDashboard
+    var keepS = T.S.state, keepG = T.S.generated, keepCur = T.S.cur, keepTab = T.S.tabId, keepCards = T.S.cards;
+    var keepReq = T.request, keepSave = T.saveState, reqUrls = [];
+    try {
+      T.S.state = { v: 4, dashboards: {}, groups: { "d:banking": { Bank: "JPM", RSSD: "1039502" } } };
+      T.S.generated = [{
+        id: "d:banking", name: "Money & Banking", section: "macro",
+        groups: [
+          { name: "Bank", paramName: "symbol", value: "JPM" },
+          { name: "RSSD", paramName: "rssd_id", value: "1039502", syncFrom: "Bank", syncUrl: "/x/bank_rssd" }
+        ],
+        tabs: [{ id: "bank-lookup", name: "Bank Lookup", items: [] }]
+      }];
+      T.S.cur = { id: "d:other", name: "Other", groups: [], tabs: [{ id: "main", name: "Main", items: [] }] };
+      T.saveState = function () {};
+      T.request = function (u) { reqUrls.push(u); return Promise.resolve({ ok: false }); };
+      T.jumpTo(T.parseMnemonic("BAC BANK").jump);
+      ok(reqUrls.indexOf("/x/bank_rssd?symbol=BAC") >= 0, "jumpTo triggers dependent RSSD sync for BAC BANK");
+    } finally {
+      T.request = keepReq; T.saveState = keepSave;
+      T.S.state = keepS; T.S.generated = keepG; T.S.cur = keepCur; T.S.tabId = keepTab; T.S.cards = keepCards;
+      if (keepCur && keepCur.id) T.openDashboard(keepCur.id, keepTab);
+    }
+  })();
+
+  // ---- chart PNG export: source (left) and an optional product footer (right) under the chart
+  (function () {
+    var keepProduct = T.product;
+    T.product = "Libre Terminal";              // the page under test may carry another product name
+    try {
+    var gd = { data: [], layout: { margin: { l: 52, r: 16, b: 30, t: 10 } }, _fullLayout: { _size: { b: 40 } }, offsetWidth: 1000, offsetHeight: 500 };
+    var foot = function (lay) { return (lay.annotations || []).filter(function (a) { return a.xref === "paper" && a.y === 0 && a.yanchor === "top"; }); };
+    [undefined, { attribution: true }].forEach(function (opts) {
+      var p = T.pngExportLayout(gd, "Title", "Source: FRED", opts), a = foot(p.layout);
+      ok(a.length === 2 && a[0].x === 0 && a[0].xanchor === "left" && /FRED/.test(a[0].text) && a[1].x === 1 && a[1].xanchor === "right" && a[1].text === "Libre Terminal",
+        "PNG footer: source left and product right (" + JSON.stringify(opts) + ")");
+      ok(p.layout.margin.b === 40 + 26 && p.height === 500 + 36 + 26, "PNG footer reserves room under the chart");
+    });
+    var off = T.pngExportLayout(gd, "Title", "Source: FRED", { attribution: false }), ao = foot(off.layout);
+    ok(ao.length === 1 && /FRED/.test(ao[0].text) && !ao.some(function (x) { return x.text === "Libre Terminal"; }), "PNG footer off: source only");
+    var none = T.pngExportLayout(gd, "Title", "", { attribution: false });
+    ok(foot(none.layout).length === 0 && none.layout.margin.b === 30 && none.height === 500 + 36, "PNG footer off and no source: nothing added under the chart");
+    var brand = T.pngExportLayout(gd, "Title", "", { attribution: true }), ab = foot(brand.layout);
+    ok(ab.length === 1 && ab[0].x === 1 && ab[0].text === "Libre Terminal" && brand.layout.margin.b === 40 + 26, "PNG footer on without a source: product footer only");
+    ok(!gd.layout.annotations && gd.layout.margin.b === 30, "PNG export leaves the chart's own layout alone");
+    ok(foot(T.pngExportLayout(gd, "Title", "", { brand: "Other" }).layout)[0].text === "Other", "PNG footer takes a brand override");
+    } finally { T.product = keepProduct; }
+  })();
+
+  // ---- the PNG footer toggle is a look preference (state.ui), never a layout edit
+  (function () {
+    var keepS = T.S.state, keepBroken = T.S.stateBroken, keepSave = T.saveState, saveCalls = 0;
+    try {
+      T.S.stateBroken = true;
+      T.saveState = function () { saveCalls++; };     // no debounced PUT /api/state scheduled in a live console
+      T.S.state = { v: 4, dashboards: { "d:t": { id: "d:t", tabs: [{ id: "a", name: "A", items: [] }], groups: [] } }, groups: {}, ui: { collapsed: {} } };
+      ok(T.pngAttribution() === true, "PNG footer is on by default");
+      T.setPngAttribution(false);
+      ok(T.S.state.ui.pngAttribution === false && T.pngAttribution() === false, "PNG footer can be turned off");
+      ok(!T.S.state.dashboards["d:t"].tabs[0].edited && !T.S.state.dashboards["d:t"].edited, "turning the PNG footer off edits no tab");
+      T.setPngAttribution(true);
+      ok(T.pngAttribution() === true && saveCalls === 2, "PNG footer can be turned back on via saveState");
+      T.S.state = { v: 4, dashboards: {}, groups: {} };
+      ok(T.pngAttribution() === true, "PNG footer is on with no ui state");
+    } finally { T.S.state = keepS; T.S.stateBroken = keepBroken; T.saveState = keepSave; }
+  })();
+
+  // ---- feedback and report-a-wrong-number links in the sidebar
+  (function () {
+    var links = [].slice.call(document.querySelectorAll("#sidebar .side-foot .side-links a"));
+    var bug = links.filter(function (a) { return /github\.com\/samlazs\/libre-terminal\/issues\/new/.test(a.href); })[0];
+    var fb = links.filter(function (a) { return /github\.com\/samlazs\/libre-terminal\/discussions/.test(a.href); })[0];
+    ok(bug && fb, "sidebar has report-a-wrong-number and feedback links");
+    ok(links.every(function (a) { return a.getAttribute("target") === "_blank" && /noopener/.test(a.getAttribute("rel") || ""); }), "sidebar links open in a new tab with noopener");
+  })();
+
   console.log("frontend checks: " + n + " passed");
   return n;
 })(window.T);

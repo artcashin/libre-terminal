@@ -37,6 +37,8 @@ RATE_SOURCES = {"param": "source", "options": [{"label": "OECD (FRED if OECD ref
 US_CURVE_SOURCES = {"param": "source", "options": [{"label": "Federal Reserve (FRED if it fails)", "value": "auto"}, {"label": "FRED (H.15 constant maturities)", "value": "fred"}],
                     "note": "Applies to the U.S. curve; other countries use their official source."}
 SRC_PARAM = {"paramName": "source", "value": "auto", "show": False}
+CONSENSUS_SOURCES = {"param": "source", "options": [{"label": "Yahoo Finance (2Q + 2FY, EPS & revenue, global)", "value": "yahoo"},
+                                                     {"label": "Nasdaq / Zacks (5Q + 4FY, EPS, U.S.)", "value": "nasdaq"}]}
 
 
 def _col(field, name, kind="number", tip="", **kw):
@@ -186,11 +188,16 @@ def widgets():
                  _pct("surprise", "Surprise", "Reported minus consensus, in percent of the consensus.", heat=False),
                  _pct("move_2d", "Price move", "Share price from the close before the report day to the close of the first session after it "
                       "(one window for reports before the open and after the close).", heat=False)]),
-        _w("x_consensus", "Consensus and revisions", "Analysts' consensus for this and the next quarter and fiscal year: EPS (mean, range, analysts, growth), "
-           "revenue, and how the EPS consensus has moved over 7, 30 and 90 days with the number of upward and downward revisions.",
-           "table", "/x/consensus", [_p("symbol", "Symbol", "AAPL", "Yahoo Finance ticker.")], "Estimates", YAHOO, w=20, h=12, refetch=900000,
+        _w("x_consensus", "Consensus and revisions", "Analysts' consensus by period. Yahoo Finance (default, any listing): this and the next quarter and fiscal "
+           "year, EPS (mean, range, analysts, growth), revenue, and how the EPS consensus has moved over 7, 30 and 90 days with the number of upward and "
+           "downward revisions. Nasdaq / Zacks (U.S. listings): EPS for up to 5 quarters and 4 fiscal years, with upward and downward revisions over 4 weeks.",
+           "table", "/x/consensus",
+           [_p("symbol", "Symbol", "AAPL", "Yahoo Finance ticker."),
+            {"paramName": "source", "label": "Source", "value": "yahoo", "type": "text", "optional": True, "show": False,
+             "options": [{"label": "Yahoo (2Q/2FY)", "value": "yahoo"}, {"label": "Nasdaq (5Q/4FY)", "value": "nasdaq"}]}],
+           "Estimates", YAHOO, w=20, h=12, refetch=900000, dynamicSource=True, sourceParam=CONSENSUS_SOURCES, strip=[{"param": "source", "kind": "param"}],
            cols=[_col("period", "Period", "text", "Yahoo's periods: the current quarter is the next one to be reported (on a report day, until Yahoo posts "
-                      "the results, the quarter being reported).", pinned="left"),
+                      "the results, the quarter being reported). Nasdaq's: fiscal quarters (Q) and fiscal years (FY) by the month they end.", pinned="left"),
                  _col("eps", "EPS", tip="Consensus EPS (mean).", decimalPlaces=2), _col("eps_n", "Analysts", tip="Analysts in the EPS consensus.", decimalPlaces=0),
                  _pct("eps_growth", "EPS y/y", "Consensus EPS against the same period a year earlier.", heat=False),
                  _pct("eps_chg_30d", "EPS 30d", "Change of the EPS consensus over 30 days.", heat=False),

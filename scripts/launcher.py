@@ -22,6 +22,8 @@ Standard library only; works with any Python 3.9 or newer.
   python scripts/launcher.py snapshot [--label NAME] [--force]  create a snapshot zip in local/snapshots/
   python scripts/launcher.py diff    [SNAPSHOT] [--stat]        diff working tree against the latest (or given) snapshot
   python scripts/launcher.py run {v5,v4,ui}                     one service in the foreground (restarts after any abnormal exit)
+  python scripts/launcher.py query VIEW [key=value ...] [--json|--csv|--text]  one audited /x/ view from the running UI (--list: views)
+  python scripts/launcher.py mcp                                 local MCP server (stdio) over the audited views, for MCP clients
 
 Ports: --ui-port / --v5-port / --v4-port, or the environment variables TERMINAL_UI_PORT /
 TERMINAL_V5_PORT / TERMINAL_V4_PORT. Defaults 6950 / 6900 / 6901. `start` remembers the
@@ -33,6 +35,7 @@ Everything binds to 127.0.0.1 only. Everything written at run time goes to local
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -1165,6 +1168,70 @@ def cmd_dashboards(a):
     return 0 if rebuild_dashboards(resolve_ports(a)) else 1
 
 
+def _write_out(text: str) -> None:
+    """Write to stdout as UTF-8 bytes, exactly as given (CSV keeps its CRLF line ends on every platform)."""
+    sys.stdout.flush()
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is None:
+        sys.stdout.write(text)
+    else:
+        buf.write(text.encode("utf-8"))
+        buf.flush()
+
+
+def cmd_query(a):
+    """One audited /x/ view from the running UI server, as text, JSON or CSV (errors on stderr, exit 1)."""
+    import mcp_server  # noqa: PLC0415  (terminal/mcp_server.py)
+    from redact import redact  # noqa: PLC0415
+    fmt = "json" if a.json else "csv" if a.csv else "text"
+    if a.list:
+        views = mcp_server.catalog(a.category)
+        if fmt == "json":
+            _write_out(json.dumps(views, ensure_ascii=False, indent=2) + "\n")
+        else:
+            width = max([len(v["view"]) for v in views] or [4])
+            lines = [f"{v['view'].ljust(width)}  {v['coverage']:<8}  {v['category']}: {v['name']}  "
+                     f"({', '.join(p['name'] for p in v['params']) or 'no parameters'})" for v in views]
+            _write_out("\n".join(lines) + "\n")
+        return 0
+    if not a.view:
+        print("Give a view name (see: launcher.py query --list).", file=sys.stderr)
+        return 2
+    params = {}
+    for item in a.params:
+        key, sep, val = item.partition("=")
+        if not sep or not key.strip():
+            print(f"Parameter {item!r} is not key=value (e.g. symbol=AAPL).", file=sys.stderr)
+            return 2
+        params[key.strip()] = val
+    port = resolve_ports(a)["ui"]
+    try:
+        data = mcp_server.query(a.view, params, port=port)
+        if fmt == "json":
+            out = mcp_server.compact_payload(a.view, data, limit=a.limit or 100, include_figure=a.include_figure)
+            text = json.dumps(out, ensure_ascii=False, indent=2) + "\n"
+        elif fmt == "csv":
+            text = mcp_server.format_csv(data, limit=a.limit)
+        else:
+            text = mcp_server.format_text(a.view, data, limit=a.limit or 50)
+    except mcp_server.QueryError as e:
+        print(redact(e.message), file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(redact(str(e)), file=sys.stderr)
+        return 1
+    _write_out(text)
+    return 0
+
+
+def cmd_mcp(a):
+    """Serve MCP over stdin/stdout for MCP clients (nothing else is written to stdout)."""
+    import mcp_server  # noqa: PLC0415  (terminal/mcp_server.py)
+    with contextlib.redirect_stdout(sys.stderr):
+        port = resolve_ports(a)["ui"]
+    return mcp_server.serve_stdio(port=port)
+
+
 def cmd_test(a):
     """Offline checks (no network, no running services needed)."""
     py = venv_python("v5")
@@ -1426,12 +1493,26 @@ def main():
     s = sub.add_parser("run", parents=[ports], help="run one service in the foreground")
     s.add_argument("service", choices=["v5", "v4", "ui"])
     s.add_argument("--log", action="store_true", help="write to local/logs/<service>.log with size rotation (how start runs it)")
+    s = sub.add_parser("query", parents=[ports], help="one audited /x/ view from the running UI as text, JSON or CSV (--list: views)")
+    s.add_argument("view", nargs="?", help="view name, e.g. snapshot (see --list)")
+    s.add_argument("params", nargs="*", help="view parameters as key=value, e.g. symbol=AAPL")
+    s.add_argument("--list", action="store_true", help="list the /x/ views (offline) instead of running one")
+    s.add_argument("--category", default=None, help="with --list: case-insensitive category filter")
+    fmt = s.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="compact JSON with sources, as_of, status and notes")
+    fmt.add_argument("--csv", action="store_true", help="the table as plain CSV (header row, no comments)")
+    fmt.add_argument("--text", action="store_true", help="aligned text with an audit footer (default)")
+    s.add_argument("--limit", type=int, default=None, help="most rows (default 50 text, 100 JSON, all CSV)")
+    s.add_argument("--include-figure", action="store_true", help="with --json: include the full chart figure")
+    sub.add_parser("mcp", parents=[ports], help="local MCP server (stdio) over the audited views, for MCP clients")
     a = ap.parse_args()
-    local_paths.ensure()        # create local/ (or move an old layout into it) before anything reads or writes there
+    # create local/ (or move an old layout into it) before anything reads or writes there; mcp keeps stdout for JSON-RPC
+    with contextlib.redirect_stdout(sys.stderr) if a.cmd == "mcp" else contextlib.nullcontext():
+        local_paths.ensure()
     handler = {"install": cmd_install, "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart, "status": cmd_status,
                "logs": cmd_logs, "keys": cmd_keys, "smoke": cmd_smoke, "health": cmd_health, "dashboards": cmd_dashboards,
                "test": cmd_test, "gate": cmd_gate, "check": cmd_check, "snapshot": cmd_snapshot, "diff": cmd_diff, "run": cmd_run,
-               "update": cmd_update}[a.cmd]
+               "update": cmd_update, "query": cmd_query, "mcp": cmd_mcp}[a.cmd]
     return handler(a) or 0
 
 

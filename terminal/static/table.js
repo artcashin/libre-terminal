@@ -843,24 +843,39 @@
     order.forEach(function (k) { lines.push([k].concat(cols.map(function (c) { return rows[k][c]; })).map(q).join(sep)); });
     return lines.join("\r\n");
   };
-  /** Save a rendered chart as a PNG on the dark card background, with the card title on top. */
-  T.exportPNG = function (gd, title, file, sourceLine) {
-    if (!window.Plotly || !gd || !gd.data) return;
+  /**
+   * The layout and size of a chart PNG: the card title on top; under the chart the source (left) and, unless
+   * opts.attribution is false, a small product footer (right).
+   */
+  T.pngExportLayout = function (gd, title, sourceLine, opts) {
+    var showAttr = !(opts && opts.attribution === false);
+    var brand = (opts && opts.brand) || T.product || "Libre Terminal";
     var lay = JSON.parse(JSON.stringify(gd.layout || {}));
     lay.paper_bgcolor = INK.surface; lay.plot_bgcolor = INK.surface;
     lay.margin = Object.assign({ l: 52, r: 16, b: 34, t: 10 }, lay.margin);
     lay.margin.t = (lay.margin.t || 10) + 36;
     lay.title = { text: T.esc(title || ""), x: 0.01, xanchor: "left", y: 0.985, yanchor: "top", font: { color: INK.text, size: 15 } };
-    if (sourceLine) {
-      // the source goes under the chart, below whatever the tick labels took (the drawn bottom margin), so it is never cut off
+    var foot = !!sourceLine || showAttr;
+    if (foot) {
+      // the footer goes under the chart, below whatever the tick labels took (the drawn bottom margin), so it is never cut off
       var drawnB = (gd._fullLayout && gd._fullLayout._size && gd._fullLayout._size.b) || lay.margin.b || 34;
       lay.margin.b = drawnB + 26;
       lay.xaxis = Object.assign({}, lay.xaxis, { automargin: false });
-      lay.annotations = (lay.annotations || []).concat([{ text: T.esc(sourceLine), xref: "paper", yref: "paper", x: 0, y: 0, xanchor: "left", yanchor: "top", yshift: -(drawnB + 4),
-        showarrow: false, align: "left", font: { color: INK.muted, size: 11 } }]);
+      var notes = [];
+      if (sourceLine) notes.push({ text: T.esc(sourceLine), xref: "paper", yref: "paper", x: 0, y: 0, xanchor: "left", yanchor: "top", yshift: -(drawnB + 4),
+        showarrow: false, align: "left", font: { color: INK.muted, size: 11 } });
+      if (showAttr) notes.push({ text: T.esc(brand), xref: "paper", yref: "paper", x: 1, y: 0, xanchor: "right", yanchor: "top", yshift: -(drawnB + 4),
+        showarrow: false, align: "right", font: { color: "#6f6d68", size: 10 } });
+      lay.annotations = (lay.annotations || []).concat(notes);
     }
-    var w = Math.max(gd.offsetWidth || 0, 900), h = Math.max((gd.offsetHeight || 0) + 36 + (sourceLine ? 26 : 0), 480);
+    var w = Math.max(gd.offsetWidth || 0, 900), h = Math.max((gd.offsetHeight || 0) + 36 + (foot ? 26 : 0), 480);
     lay.width = w; lay.height = h;
+    return { layout: lay, width: w, height: h };
+  };
+  /** Save a rendered chart as a PNG on the dark card background (see pngExportLayout). */
+  T.exportPNG = function (gd, title, file, sourceLine, opts) {
+    if (!window.Plotly || !gd || !gd.data) return;
+    var p = T.pngExportLayout(gd, title, sourceLine, opts), lay = p.layout, w = p.width, h = p.height;
     window.Plotly.toImage({ data: JSON.parse(JSON.stringify(gd.data)), layout: lay }, { format: "png", width: w, height: h, scale: 2 })
       .then(function (url) { T.downloadURL(file, url); T.toast("Chart saved as " + file); })
       .catch(function (e) { T.toast("Could not save the chart: " + T.userText(e, { source: "The browser" })); });

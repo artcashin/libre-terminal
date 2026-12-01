@@ -6,6 +6,7 @@ history has the actual, its estimates have rolled to the next quarter, its calen
 Expected values are worked out by hand."""
 
 import datetime as dt
+import os
 
 from _common import check, done
 
@@ -468,6 +469,122 @@ finally:
     c._est_raw = saved_raw
     c._report_info, c._earnings_release, c._last_price, c.history, c._today = saved[1], saved[2], saved[3], saved[4], saved[5]
     c._yahoo_quarter_chart, c._options_chain = saved_chart, saved_chain
+    c._cache.clear()
+
+# ---- Nasdaq / Zacks extended EPS consensus (source="nasdaq"): 5 quarters and 4 fiscal years, U.S. only, USD,
+# growth only against Nasdaq's own row a year earlier. Fixture shaped like Nasdaq's earnings-forecast answer for AAPL.
+check(c._parse_fiscal_month("Sep 2027") == (2027, 9) and c._parse_fiscal_month("Dec 2026") == (2026, 12), "fiscal month parsed")
+check(c._parse_fiscal_month("") is None and c._parse_fiscal_month("Foo 2026") is None and c._parse_fiscal_month(None) is None, "unparseable fiscal month: None")
+
+
+def nq_row(end, eps, lo=None, hi=None, n=None, up=None, down=None):
+    return {"fiscalEnd": end, "consensusEPSForecast": eps, "lowEPSForecast": lo, "highEPSForecast": hi, "noOfEstimates": n, "up": up, "down": down}
+
+
+NQ_AAPL = {"quarterly": [nq_row("Dec 2026", 2.94, 2.86, 3.18, 10, 4, 2), nq_row("Mar 2027", "2.14", 2.0, 2.3, 9, 1, 1),
+                         nq_row("Jun 2027", 2.10, 1.95, 2.25, 9, 0, 1), nq_row("Sep 2027", 2.20, 2.05, 2.4, 8, 2, 0),
+                         nq_row("Dec 2027", 3.15, 3.01, 3.27, 5, 0, 0)],
+          "yearly": [nq_row("Sep 2027", 9.45, 8.34, 10.50, 13, 4, 7), nq_row("Sep 2028", 10.41, 9.5, 11.2, 12, 3, 2),
+                     nq_row("Sep 2029", 12.06, 11.0, 13.0, 4, "0", "1"), nq_row("Sep 2030", 13.77, 13.0, 14.5, 2, 0, 0)]}
+saved_nq, saved_fetch, saved_raw = c._nasdaq_forecast, c.fetch, c._est_raw
+nq_calls = []
+try:
+    c._nasdaq_forecast = lambda sym: (nq_calls.append(sym), NQ_AAPL)[1]
+    c._est_raw = lambda sym: (_ for _ in ()).throw(AssertionError("Yahoo asked for a Nasdaq consensus"))
+    out = c.consensus(symbol="AAPL", source="nasdaq")
+    rows = {r["period"]: r for r in out["results"]}
+    check([r["period"] for r in out["results"]] == ["Q Dec 2026", "Q Mar 2027", "Q Jun 2027", "Q Sep 2027", "Q Dec 2027",
+                                                    "FY Sep 2027", "FY Sep 2028", "FY Sep 2029", "FY Sep 2030"], "quarters first, then fiscal years, in Nasdaq's order")
+    q0, q4 = rows["Q Dec 2026"], rows["Q Dec 2027"]
+    check((q0["eps"], q0["eps_low"], q0["eps_high"], q0["eps_n"], q0["up_30d"], q0["down_30d"], q0["eps_growth"]) == (2.94, 2.86, 3.18, 10, 4, 2, None),
+          "Q Dec 2026: 2.94 (2.86-3.18), 10 analysts, 4 up / 2 down, no year-earlier row")
+    check(rows["Q Mar 2027"]["eps"] == 2.14 and all(rows[k]["eps_growth"] is None for k in ("Q Mar 2027", "Q Jun 2027", "Q Sep 2027")), "quarters without a year-earlier Nasdaq row: no growth")
+    check((q4["eps"], q4["eps_low"], q4["eps_high"], q4["eps_n"], q4["up_30d"], q4["down_30d"]) == (3.15, 3.01, 3.27, 5, 0, 0)
+          and abs(q4["eps_growth"] - 0.07142857142857142) < 1e-12, "Q Dec 2027 vs Q Dec 2026: +7.14%")
+    y0 = rows["FY Sep 2027"]
+    check((y0["eps"], y0["eps_low"], y0["eps_high"], y0["eps_n"], y0["up_30d"], y0["down_30d"], y0["eps_growth"]) == (9.45, 8.34, 10.50, 13, 4, 7, None),
+          "FY Sep 2027: 9.45 (8.34-10.50), 13 analysts, 4 up / 7 down, no growth")
+    check(abs(rows["FY Sep 2028"]["eps_growth"] - 0.10158730158730159) < 1e-12 and abs(rows["FY Sep 2029"]["eps_growth"] - 0.1585014409221902) < 1e-12
+          and abs(rows["FY Sep 2030"]["eps_growth"] - 0.1417910447761194) < 1e-12, "fiscal-year growth from Nasdaq's own previous year")
+    check(rows["FY Sep 2029"]["up_30d"] == 0 and rows["FY Sep 2029"]["down_30d"] == 1 and isinstance(rows["FY Sep 2029"]["down_30d"], int), "revision counts as integers")
+    check(all(r[k] is None for r in out["results"] for k in ("rev", "rev_low", "rev_high", "rev_n", "rev_growth", "eps_chg_7d", "eps_chg_30d", "eps_chg_90d", "up_7d", "down_7d")),
+          "fields Nasdaq does not publish: blank")
+    check(out["currency"] == "USD" and out["sources"][0]["name"] == "Nasdaq" and "Yahoo" not in out["as_of_na"] and "Nasdaq" in out["as_of_na"],
+          "USD, sourced to Nasdaq, no publication date named as Nasdaq's")
+    strict_was = os.environ.get("TERMINAL_STRICT_CONTRACT")
+    os.environ["TERMINAL_STRICT_CONTRACT"] = "1"
+    try:
+        env = c.dispatch("consensus", {"symbol": "AAPL", "source": "nasdaq"})
+    finally:
+        if strict_was is None:
+            os.environ.pop("TERMINAL_STRICT_CONTRACT", None)
+        else:
+            os.environ["TERMINAL_STRICT_CONTRACT"] = strict_was
+    check(env["currency"] == "USD" and env["sources"][0]["name"] == "Nasdaq" and "Zacks" in env["as_of_na"] and len(env["results"]) == 9,
+          "the Nasdaq consensus passes the contract envelope (strict)")
+    check(c.static_sources("consensus", {"source": "nasdaq"})[0]["name"] == "Nasdaq" and c.static_sources("consensus", {})[0]["name"] == "Yahoo Finance",
+          "static sources follow the source picked")
+
+    # growth never across a negative / zero prior EPS or a skipped year
+    c._nasdaq_forecast = lambda sym: {"quarterly": [], "yearly": [nq_row("Dec 2026", -0.50), nq_row("Dec 2027", 0.80)]}
+    check(c.consensus(symbol="XYZ", source="nasdaq")["results"][1]["eps_growth"] is None, "negative prior EPS: no growth")
+    c._nasdaq_forecast = lambda sym: {"quarterly": [], "yearly": [nq_row("Dec 2026", 2.00), nq_row("Dec 2028", 3.00)]}
+    check(c.consensus(symbol="XYZ", source="nasdaq")["results"][1]["eps_growth"] is None, "skipped fiscal year: no growth")
+
+    # no rows: not covered
+    c._nasdaq_forecast = lambda sym: {"quarterly": [], "yearly": []}
+    try:
+        c.consensus(symbol="XYZ", source="nasdaq")
+        check(False, "empty Nasdaq forecast must raise")
+    except c.CompositeError as e:
+        check(e.kind == "not_covered", f"empty Nasdaq forecast: not_covered ({e.kind})")
+
+    # a listing outside the U.S.: not covered, nothing asked
+    nq_calls.clear()
+    fetched = []
+    c._nasdaq_forecast = lambda sym: (nq_calls.append(sym), NQ_AAPL)[1]
+    c.fetch = lambda *a, **k: fetched.append(a) or {}
+    for s in ("SAP.DE", "7203.T"):
+        try:
+            c.consensus(symbol=s, source="nasdaq")
+            check(False, f"{s} on Nasdaq must raise")
+        except c.CompositeError as e:
+            check(e.kind == "not_covered", f"{s}: not_covered ({e.kind})")
+    check(nq_calls == [] and fetched == [], "non-U.S. listings: no Nasdaq request made")
+
+    # invalid source
+    try:
+        c.consensus(symbol="AAPL", source="bad")
+        check(False, "invalid source must raise")
+    except c.CompositeError as e:
+        check(e.kind == "input", f"invalid source: input error ({e.kind})")
+
+    # share class: Nasdaq's dot notation in the URL; an answer with no rows raises not_covered
+    c._nasdaq_forecast = saved_nq
+    urls = []
+
+    def fake_fetch(url, **kw):
+        urls.append((url, kw))
+        return {"data": {"quarterlyForecast": {"rows": None}, "yearlyForecast": {"rows": []}}, "status": {"rCode": 200}}
+    c.fetch = fake_fetch
+    c._cache.clear()
+    try:
+        c.consensus(symbol="BF-B", source="nasdaq")
+        check(False, "BF-B with no rows must raise")
+    except c.CompositeError as e:
+        check(e.kind == "not_covered", f"BF-B with no rows: not_covered ({e.kind})")
+    check(len(urls) == 1 and urls[0][0] == "https://api.nasdaq.com/api/analyst/BF.B/earnings-forecast" and urls[0][1].get("provider") == "nasdaq",
+          f"share class asked as BF.B through the Nasdaq policy ({urls[:1]})")
+    c._cache.clear()
+    urls.clear()
+    c.fetch = lambda url, **kw: (urls.append(url), {"data": {"quarterlyForecast": {"rows": NQ_AAPL["quarterly"]}, "yearlyForecast": {"rows": NQ_AAPL["yearly"]}},
+                                                   "status": {"rCode": 200}})[1]
+    got = c._nasdaq_forecast("AAPL")
+    check(len(got["quarterly"]) == 5 and len(got["yearly"]) == 4 and urls == ["https://api.nasdaq.com/api/analyst/AAPL/earnings-forecast"], "forecast rows extracted")
+    c._nasdaq_forecast("AAPL")
+    check(len(urls) == 1, "forecast kept an hour (one request)")
+finally:
+    c._nasdaq_forecast, c.fetch, c._est_raw = saved_nq, saved_fetch, saved_raw
     c._cache.clear()
 
 # ---- the analyst-actions patch on the real Yahoo fetcher: no 0.00 targets, newest first

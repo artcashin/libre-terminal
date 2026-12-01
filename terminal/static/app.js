@@ -183,6 +183,9 @@
     openDefault();
   }
   T.saveState = saveNow;
+  /** Chart PNG exports carry a small "Libre Terminal" footer unless turned off: a look preference (state.ui), never a layout edit. */
+  T.pngAttribution = function () { return !(S.state.ui && S.state.ui.pngAttribution === false); };
+  T.setPngAttribution = function (on) { S.state.ui = S.state.ui || {}; S.state.ui.pngAttribution = !!on; if (T.saveState) T.saveState(); };
   /** The user changed the layout or a widget: built-in dashboards save per-card overrides, others keep a full copy. */
   function touch() {
     if (S.cur) {
@@ -1513,6 +1516,20 @@
     return S.cur ? S.cur.groups.filter(function (g) { return (item.groups || []).indexOf(g.name) >= 0; }) : [];
   }
   var syncSeq = {};
+  function syncDependentGroups(g, skip) {
+    if (!S.cur || g.value == null || g.value === "") return;
+    S.cur.groups.forEach(function (o) {
+      if (o === g || o.syncFrom !== g.name || !o.syncUrl || (skip && o.name in skip)) return;
+      var mySeq = (syncSeq[o.name] = (syncSeq[o.name] || 0) + 1), dashId = S.cur.id;
+      T.request(o.syncUrl + "?" + encodeURIComponent(g.paramName) + "=" + encodeURIComponent(g.value))
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          if (mySeq !== syncSeq[o.name] || !S.cur || S.cur.id !== dashId) return;
+          if (j && j[o.paramName] != null && String(j[o.paramName]) !== String(o.value || "")) setGroup(o, String(j[o.paramName]));
+        })
+        .catch(function () {});
+    });
+  }
   function setGroup(g, v, sourceWin) {
     if (typeof v === "string") { v = v.trim(); if (g.paramName === "symbol") v = v.toUpperCase(); }
     if (Array.isArray(v) && !v.length) v = null;
@@ -1523,19 +1540,7 @@
     if (S.cur) S.cur.groups.forEach(function (o) { if (o !== g && o.resetWith === g.name && o.value != null && o.value !== "") { o.value = null; rememberGroup(o); reset.push(o.name); } });
     if (S.cur && S.cur.id.indexOf("d:") !== 0 && S.state.dashboards[S.cur.id]) S.state.dashboards[S.cur.id] = S.cur;
     paintGroups();
-    if (S.cur && g.value != null && g.value !== "") {
-      S.cur.groups.forEach(function (o) {
-        if (o === g || o.syncFrom !== g.name || !o.syncUrl) return;
-        var mySeq = (syncSeq[o.name] = (syncSeq[o.name] || 0) + 1), dashId = S.cur.id;
-        T.request(o.syncUrl + "?" + encodeURIComponent(g.paramName) + "=" + encodeURIComponent(g.value))
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (j) {
-            if (mySeq !== syncSeq[o.name] || !S.cur || S.cur.id !== dashId) return;
-            if (j && j[o.paramName] != null && String(j[o.paramName]) !== String(o.value || "")) setGroup(o, String(j[o.paramName]));
-          })
-          .catch(function () {});
-      });
-    }
+    syncDependentGroups(g);
     var routed = false;
     S.cards.slice().forEach(function (c) {
       if (reset.length && (c.item.groups || []).some(function (n) { return reset.indexOf(n) >= 0; }) && (c.item.groups || []).indexOf(g.name) < 0) {
@@ -1649,12 +1654,13 @@
       var sg = (S.state.groups[l.dash] = S.state.groups[l.dash] || {}), more = l.groups || {}, before = sg[l.group];
       sg[l.group] = l.value;
       Object.keys(more).forEach(function (k) { sg[k] = more[k]; });      // a CUSIP: Issuer and Bond together
-      saveNow();
+      if (T.saveState) T.saveState();
       if (!openDashboard(l.dash, l.tab)) return;
       var g = S.cur.groups.filter(function (x) { return x.name === l.group; })[0];
       if (g && g.value !== l.value) setGroup(g, l.value);
       else if (g && before !== l.value) {             // set before opening: a group that starts over with this one does so now
         S.cur.groups.forEach(function (o) { if (o.resetWith === g.name && !(o.name in more) && o.value != null && o.value !== "") setGroup(o, null); });
+        syncDependentGroups(g, more);
       }
       Object.keys(more).forEach(function (k) {
         var o = S.cur.groups.filter(function (x) { return x.name === k; })[0];
@@ -1688,6 +1694,63 @@
     return (10 - total % 10) % 10 === +s.charAt(8);
   }
   T.cusipOk = cusipOk;
+  /**
+   * Mnemonic commands in the Go-To box: "<TICKER> <CODE>" (NVDA FA, AAPL ERN, JPM BND) opens that security on the
+   * matching dashboard tab; a standalone code (WEI, WIRP, ECO) opens its dashboard tab. Returns a Go-To entry or null.
+   */
+  var MN_STOP = ("us uk eu in on of to by at or as is no up so my we he it the and for all new old one two top big low high fed gdp cpi pce ppi oil gas tax job pay day net raw sec rate bond real data news list "
+    + "corporate compare crypto market central commodity currency country credit equity global world energy yield sector index company federal treasury regional financial economic consumer business earnings options futures housing inflation calendar dividend insider analyst mutual private public gold silver").split(" ");
+  var MN_SYM = (function () {
+    var out = {};
+    function add(codes, dash, tab, group, desc, dest) { codes.split(" ").forEach(function (c) { out[c] = { dash: dash, tab: tab, group: group, desc: desc, dest: dest }; }); }
+    add("DES", "d:eq-company", "overview", "Symbol", "Company overview", "Company › Overview");
+    add("FA", "d:eq-company", "financials", "Symbol", "Financial statements", "Company › Financials");
+    add("ERN EE ANR", "d:eq-company", "estimates", "Symbol", "Earnings & estimates", "Company › Estimates");
+    add("RV COMP COMPS", "d:eq-company", "price-peers", "Symbol", "Price & comparable peers", "Company › Price & Peers");
+    add("VAL MULT GR", "d:eq-company", "growth-ratios", "Symbol", "Valuation bands & ROIC", "Company › Growth & Ratios");
+    add("HDS OWN MGMT INS", "d:eq-company", "ownership-insiders", "Symbol", "Ownership & insiders", "Company › Ownership & Insiders");
+    add("DVD EVTS CAL", "d:eq-company", "dividends-events", "Symbol", "Dividends & events", "Company › Dividends & Events");
+    add("SEG KPI", "d:eq-company", "segments-kpis", "Symbol", "Segments & KPIs", "Company › Segments & KPIs");
+    add("FIL SEC", "d:eq-company", "filings-sec-data", "Symbol", "Filings & SEC data", "Company › Filings & SEC Data");
+    add("SI SHORT FTD", "d:eq-company", "shorts-dark-pool", "Symbol", "Shorts & dark pool", "Company › Shorts & Dark Pool");
+    add("OMON OPT", "d:options", "chain", "Symbol", "Option chain", "Options › Chain");
+    add("OVME VOL GEX", "d:options", "volatility", "Symbol", "Options volatility & GEX", "Options › Volatility");
+    add("G GP CHART", "d:markets", "chart", "Symbol", "Compare chart", "Markets Summary › Chart");
+    add("CN NEWS", "d:news", "company-world", "Symbol", "Company news", "News › Company & World");
+    add("BND DDIS TRACE DEBT", "d:credit", "bond-lookup-trace", "Issuer", "Corporate bonds (TRACE)", "Credit › Bond Lookup");
+    add("ETF HOLD", "d:etfs", "etf-profile", "Symbol", "ETF profile & holdings", "ETFs › Profile");
+    add("BANK UBPR", "d:banking", "bank-lookup", "Bank", "Bank peer ratios (UBPR)", "Money & Banking › Bank Lookup");
+    return out;
+  })();
+  var MN_ONE = {
+    WEI: ["d:indices", "world-indices", "World equity indices", "Indices › World Indices"],
+    WIRP: ["d:rates", "policy-expectations", "OIS policy paths", "Rates & Curves › Policy Expectations"],
+    YCRV: ["d:rates", "global", "Global sovereign yield curves", "Rates & Curves › Global"],
+    ECO: ["d:eq-calendar", "economic", "Economic calendar", "Calendars › Economic"],
+    ECAL: ["d:eq-calendar", "corporate", "Corporate & earnings calendar", "Calendars › Corporate"],
+    MOST: ["d:eq-screen", "movers", "Market movers", "Screener › Movers"],
+    EQS: ["d:eq-screen", "screener", "Equity screener", "Screener › Screener"],
+    TRACE: ["d:credit", "bond-lookup-trace", "Corporate bond lookup (TRACE)", "Credit › Bond Lookup"],
+    CDS: ["d:credit", "spreads", "Credit spreads & CDS indices", "Credit › Spreads"],
+    COT: ["d:futures", "positioning-cot", "Futures COT positioning", "Futures › Positioning (COT)"],
+    WFX: ["d:fx", "board", "Currency boards & strength", "FX › Board"],
+    CMDTY: ["d:commodities", "board", "Commodities board", "Commodities › Board"],
+    RRG: ["d:factors", "live", "Factor & sector rotation", "Factors › Live"],
+    TOP: ["d:news", "markets", "Market news monitor", "News › Markets"]
+  };
+  T.parseMnemonic = function (q) {
+    q = String(q || "").trim();
+    if (!q) return null;
+    var one = Object.prototype.hasOwnProperty.call(MN_ONE, q.toUpperCase()) ? MN_ONE[q.toUpperCase()] : null;
+    if (one) return { kind: "Command", label: q.toUpperCase(), name: one[2], where: "→ " + one[3], dash: one[0], tab: one[1], cmd: true };
+    var m = /^([A-Za-z0-9.^=\-]{1,12})\s+([A-Za-z]{1,6})$/.exec(q);
+    if (!m || MN_STOP.indexOf(m[1].toLowerCase()) >= 0) return null;
+    var code = m[2].toUpperCase(), d = Object.prototype.hasOwnProperty.call(MN_SYM, code) ? MN_SYM[code] : null;
+    if (!d || (code === "G" && m[1].length < 2)) return null;
+    var sym = m[1].toUpperCase();
+    return { kind: "Command", label: sym + " " + code, name: d.desc, where: "→ " + d.dest, cmd: true, dash: d.dash, tab: d.tab,
+      jump: { label: d.desc, dash: d.dash, tab: d.tab, group: d.group, value: sym }, remember: sym };
+  };
   /** A table cell asked to set `param` elsewhere (click a ticker, a country, a filing…). */
   function broadcast(from, param, value, row) {
     if (param === "__open") { openSecurity(value); return true; }
@@ -2057,6 +2120,7 @@
   T.openSecurity = openSecurity;
   T.openDashboard = openDashboard;
   function goTo(e) {
+    if (e.remember && T.sec && T.sec.remember) T.sec.remember(e.remember);
     if (e.jump) return jumpTo(e.jump);
     if (e.sec) return openSecurity(e.sec.symbol, e.sec.type, e.sec.name);
     if (e.ticker) return openSecurity(e.ticker);
@@ -2137,7 +2201,8 @@
         });
         var secs = secFor === q ? secRows.slice(0, 7).map(function (r) { return secEntry(r); }) : [];
         // FRED:<series id> opens the series on the Markets Summary chart; a check-digit-valid CUSIP opens the bond lookup
-        var direct = /^FRED:[A-Za-z0-9_.]+$/i.test(q) ? [{ kind: "FRED", label: q.toUpperCase(), name: "FRED series", where: "→ Markets Summary › Chart", ticker: q.toUpperCase() }]
+        var mn = T.parseMnemonic(q);
+        var direct = mn ? [mn] : /^FRED:[A-Za-z0-9_.]+$/i.test(q) ? [{ kind: "FRED", label: q.toUpperCase(), name: "FRED series", where: "→ Markets Summary › Chart", ticker: q.toUpperCase() }]
           : cusipOk(q) ? [{ kind: "CUSIP", label: q.toUpperCase(), name: "bond (FINRA TRACE)", where: "→ Credit › Bond Lookup",
             jump: { label: "Bond", dash: "d:credit", tab: "bond-lookup-trace", group: "Issuer", value: q.toUpperCase(), groups: { Bond: q.toUpperCase() } } }] : [];
         if (secFor === q && !secs.length && /^[A-Za-z0-9.^=\-]{1,12}$/.test(q)) secs = [{ kind: "Ticker", label: q.toUpperCase(), name: "open as typed", where: "→ " + T.sec.where(q), ticker: q.toUpperCase() }];
@@ -2149,14 +2214,16 @@
         var local = hits.slice(0, secs.length ? 9 : 14);
         // an equity CUSIP (037833100) is found by the security search too: the listing first, the bond lookup after it
         var equityCusip = direct.length && direct[0].kind === "CUSIP" && secs.length && !fallbackOnly;
-        shown = equityCusip ? secs.concat(direct, local) : direct.concat(dataFirst ? local.concat(secs) : secs.concat(local));
+        var dataMatchesPhrase = mn && mn.jump && hits.some(function (e) { return at(e) >= 0; });
+        shown = equityCusip ? secs.concat(direct, local) : dataMatchesPhrase ? local.concat(direct, secs)
+          : direct.concat(dataFirst ? local.concat(secs) : secs.concat(local));
         foot = (secFor === q ? "" : "Looking up securities… · ") + hits.length + " dashboards and datasets · ↑↓ move · Enter opens";
       }
       if (hl >= shown.length) hl = 0;
       var list = el("div", { class: "pop-list goto-list" });
       shown.forEach(function (e, i) {
-        var row = el("div", { class: "opt" + (i === hl ? " hl" : "") }, [el("span", { class: "tag" + (e.sec || e.ticker ? " sec" : "") }, e.kind),
-          el("span", { class: "gl" + (e.sec || e.ticker ? " mono" : "") }, e.label), e.name != null ? el("span", { class: "gn" }, e.name) : null, el("span", { class: "gw" }, e.where)]);
+        var row = el("div", { class: "opt" + (i === hl ? " hl" : "") }, [el("span", { class: "tag" + (e.cmd ? " cmd" : e.sec || e.ticker ? " sec" : "") }, e.kind),
+          el("span", { class: "gl" + (e.sec || e.ticker || e.cmd ? " mono" : "") }, e.label), e.name != null ? el("span", { class: "gn" }, e.name) : null, el("span", { class: "gw" }, e.where)]);
         row.addEventListener("mousedown", function (ev) { ev.preventDefault(); pick(e); });
         list.appendChild(row);
       });
@@ -2196,7 +2263,7 @@
       else if (e.key === "Enter") {
         e.preventDefault();
         var q = input.value.trim();
-        if (!q || secFor === q || (shown[hl] && (shown[hl].jump || /^FRED:/i.test(shown[hl].label)))) { if (shown[hl]) pick(shown[hl]); }
+        if (!q || secFor === q || (shown[hl] && (shown[hl].jump || shown[hl].cmd || /^FRED:/i.test(shown[hl].label)))) { if (shown[hl]) pick(shown[hl]); }
         else { wantPick = hl === 0; if (!wantPick && shown[hl]) pick(shown[hl]); else lookup(); }   // wait for the lookup, then take the best match
       }
       else if (e.key === "Escape") { input.value = ""; close(); input.blur(); }
@@ -2220,11 +2287,12 @@
   /** Short in-app guide (top bar "?", or the ? key). */
   function openHelp() {
     var el = T.el;
-    function sec(title, rows) {
+    function sec(title, rows) {          // r[1]: text, a node, or a list of text and nodes
       return el("div", { class: "help-sec" }, [el("h3", null, title)].concat(rows.map(function (r) {
-        return el("div", { class: "help-row" }, [el("span", { class: "help-k" }, r[0]), el("span", null, r[1])]);
+        return el("div", { class: "help-row" }, [el("span", { class: "help-k" }, r[0]), el("span", null, Array.isArray(r[1]) ? r[1] : [r[1]])]);
       })));
     }
+    function link(href, text) { return el("a", { class: "help-link", href: href, target: "_blank", rel: "noopener" }, text); }
     var box = el("div", { class: "modal help-box" }, [
       el("div", { class: "help-head" }, [el("b", null, (T.product || "Libre Terminal") + (T.version ? " v" + T.version : "") + ": quick guide"), el("button", { class: "icon-btn", type: "button", title: "Close (Esc)", onclick: function () { m.close(); } }, "✕")]),
       el("div", { class: "help-body" }, [
@@ -2233,12 +2301,13 @@
           ["Ctrl+K", "Add a widget from the library"],
           ["[  ]", "Previous / next tab"], ["Esc", "Close a maximized card, menu or dialog"], ["?", "This guide"]]),
         sec("Find things", [["Search", "Type a ticker (AAPL, 7203.T, SHEL.L) or company name (toyota) for Company; an SEC CIK (0000320193) or an equity CUSIP (037833100) for its listing; a topic (cpi, sofr, options) for that card; a bond CUSIP (037833CJ7) for Bond Lookup; or FRED:<series> (FRED:DGS10) for the Compare chart."],
+          ["Mnemonics", "Type <TICKER> <CODE> (NVDA FA, AAPL ERN, MSFT OMON, JPM BND, SAP.DE RV, SPY GP) or standalone codes (WEI, WIRP, YCRV, ECO, MOST, EQS, TRACE, CDS, COT, RRG) to jump straight there."],
           ["Pickers", "Symbol, Country and Bank boxes at the top drive linked cards. Clicking a ticker, country, CUSIP, CRD, RSSD or bill id in a table fills them too."]]),
         sec("Work with cards", [["Source: X ▾", "Click the header source to switch providers for the same data or open the source's page."],
           ["↻ Refresh", "Card ↻ bypasses server and browser cache for that card; top-bar ↻ reloads all cards on the current tab; Restart (next to Refresh) restarts the data services if charts or data stop responding."],
           ["Dataset", "Library cards (EIA, BLS, USDA, regional Feds, FFIEC) hold a family of datasets and remember your pick."],
           ["Columns", "Lists open with key columns. ⋯ › Columns shows or hides the rest; Default columns resets."],
-          ["⤓ Export", "Copy a table for Excel, download CSV, or save a chart as PNG (exports include source and date)."],
+          ["⤓ Export", "Copy a table for Excel, download CSV, or save a chart as PNG (exports include source and date; chart PNGs carry a small Libre Terminal footer you can turn off in the same menu)."],
           ["⋯ menu", "Plot a table, flip rows and columns (compact tables up to 60 rows), show settings, or remove the card. Drag header to move, double-click header (or ⤢) to maximize, drag corner to resize."]]),
         sec("Desks & comparisons", [["Watchlist & Comps", "Markets Summary › Overview watchlists (click a name to chart); Company › Overview peer comps with peer median."],
           ["Valuation & Risk", "Company › Growth & Ratios (Valuation bands over 3/5/10Y across P/E, EV/EBITDA, EV/Sales, P/S, P/B, plus DuPont ROE & ROIC) and Company › Price & Peers (risk vs peers)."],
@@ -2248,7 +2317,9 @@
         sec("API keys & services", [["Keyless & free keys", "Runs keyless by default on the main V5 data service. Optional free FRED, BLS, EIA and Congress.gov keys unlock extra cards (Setup-Keys.cmd or local/api_keys.env, then restart)."],
           ["Data status", "Data Explorers › Data status lists configured keys, card counts, sign-up links, runtime fixes, and any source down upstream."]]),
         sec("Python & AI assistants", [["Python", "The same data from scripts: run .venv-v5\\Scripts\\python.exe, then from openbb import obb; obb.equity.price.historical(\"AAPL\", provider=\"yfinance\").to_df()."],
-          ["MCP", "Assistants that support MCP can query the same data service through openbb-mcp: copy config/mcp.example.json into the assistant's MCP settings and set the folder path in it."]])
+          ["MCP", "Assistants that support MCP can read the terminal's own audited views through the libre-terminal server (launcher.py mcp), or query the same data service through openbb-mcp; scripts can use launcher.py query. Copy config/mcp.example.json into the assistant's MCP settings and set the folder path in it."]]),
+        sec("Feedback & issues", [["Wrong number / bug", [link("https://github.com/samlazs/libre-terminal/issues/new?labels=bug&title=Wrong+number%3A+", "Open an issue"), " with the card, symbol and what you expected."]],
+          ["Feedback & ideas", [link("https://github.com/samlazs/libre-terminal/discussions", "GitHub Discussions"), " for suggestions and questions."]]])
       ])
     ]);
     var m = T.modal(box);

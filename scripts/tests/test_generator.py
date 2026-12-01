@@ -117,6 +117,12 @@ else:
         for old, new in bd.RENAMED_TABS.get(d["id"], {}).items():
             check(new in tids, f"{d['id']}: renamed tab {old} -> {new} exists")
             check(old not in tids, f"{d['id']}: old tab id {old} no longer built")
+    # review L14: a local `import composite` inside build() once made every terminal-view card built before the first
+    # country group (d:markets ... d:rates) lose its header sources (NameError swallowed): every x card carries src
+    _nosrc = [(d["id"], it["uid"]) for d in dashes for t in d["tabs"] for it in t["items"] if it["backend"] == "x" and not it.get("src")]
+    check(not _nosrc, f"every terminal-view card names its sources before the first answer ({len(_nosrc)} without: {_nosrc[:4]})")
+    _mk = next((it for d in dashes if d["id"] == "d:markets" for t in d["tabs"] for it in t["items"] if it["backend"] == "x"), None)
+    check(_mk is not None and _mk.get("src"), "Markets Summary (built before any country group) has header sources")
     for w in out["columns"]:
         check(any(w in defs[b] for b in ("v5", "v4")), f"column preset {w} names a backend widget")
     # stable ids: the same catalog gives the same ids
@@ -198,8 +204,18 @@ else:
           f"Bond Lookup: table and curve share Issuer, history follows Bond: {g}")
     bond = next(x for x in cr["groups"] if x["name"] == "Bond")
     check(bond["paramName"] == "cusip" and bond.get("resetWith") == "Issuer" and "Click a CUSIP" in bond.get("prompt", ""), "Bond group: reset by Issuer, prompt until a bond is clicked")
+    # Company > Estimates: duplicate Analyst consensus (already on Overview #3) gives way to Nasdaq extended consensus; Yahoo EPS revisions stays at #6
+    co_est = next(t for d in dashes if d["id"] == "d:eq-company" for t in d["tabs"] if t["name"] == "Estimates")
+    est_items = co_est["items"]
+    check(len(est_items) == 8, f"Company > Estimates keeps 8 cards ({len(est_items)})")
+    check(est_items[5]["widgetId"] == "x_consensus" and est_items[5].get("params", {}).get("source") == "nasdaq",
+          f"Company > Estimates card #5 is the Nasdaq extended consensus ({est_items[5]['widgetId']}, {est_items[5].get('params')})")
+    check(est_items[6]["widgetId"] == "yfinance_estimates_eps_revisions_yfinance_obb",
+          f"Company > Estimates card #6 keeps Yahoo EPS revisions ({est_items[6]['widgetId']})")
+    est_lib = next((it for it in est_items if it.get("title") == "More estimates"), None)
+    check(est_lib is not None, "More estimates library card stays on Company > Estimates")
     co_fil = next(t for d in dashes if d["id"] == "d:eq-company" for t in d["tabs"] if t["id"] == "filings-sec-data")
-    co_wids = [it["widgetId"] for it in co_fil["items"]]
+    co_wids =[it["widgetId"] for it in co_fil["items"]]
     for req_wid in ("sec_company_filings_sec_obb", "sec_filing_headers_sec_obb", "sec_filing_viewer_sec_obb",
                     "sec_exhibit_sec_obb", "sec_income_statement_facts_sec_obb", "sec_balance_sheet_facts_sec_obb",
                     "sec_cash_flow_facts_sec_obb", "sec_financial_statements_sec_obb", "equity_compare_company_facts_sec_obb"):

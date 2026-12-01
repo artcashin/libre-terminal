@@ -24,7 +24,7 @@ The browser calls the backends directly for their own widgets and calls the UI s
 ## File map
 
 ```
-scripts/launcher.py          install / start / stop / restart / status / logs / keys / smoke / health / dashboards / test / gate / check / snapshot / diff / update / run
+scripts/launcher.py          install / start / stop / restart / status / logs / keys / smoke / health / dashboards / test / gate / check / snapshot / diff / update / query / mcp / run
 scripts/updater.py           GitHub release check, ZIP verification, staged in-place update with rollback
 scripts/install.ps1          Windows installer behind Install.cmd: refuses a folder path over 83 chars (MAX_PATH), makes sure uv is present, then runs launcher.py install
 scripts/run_backend.py       starts a backend with the runtime patches below and the freeze watchdog
@@ -40,6 +40,7 @@ scripts/probe.py             stdlib live probe of a running terminal: status cou
 scripts/tests/               offline checks (run_all.py is the parallel entry point), frontend_checks.js / viewing_checks.js (browser),
                              _browser.py (headless runner), _fixtures.py + fixtures/ (fault injection and canned answers)
 terminal/server.py           UI server: static page, dashboards, saved state, service status and restart, /x/* views (see UI server)
+terminal/mcp_server.py       stdlib local MCP stdio server and CLI query helpers wrapping audited /x/* views
 terminal/version.py          release version constant (VERSION) shared by server.py, /api/config and project_check.py
 terminal/composite/          the terminal's own views, split by topic (core/, markets/, rates/, macro/, geo/, equity/); core/contract.py is the response envelope, error kinds,
                              route budgets and COVERAGE; core/num.py the numeric boundary (num/finite/banded, BANDS); warm.py the two-phase cache warmer
@@ -401,6 +402,6 @@ from openbb import obb
 obb.sec.financial_statements(symbol="MSFT").to_df()
 ```
 
-`config/mcp.example.json` shows how to register OpenBB's MCP server (`openbb-mcp`, installed in `.venv-v5`)
-with a tool that supports MCP: copy it to `.mcp.json` in the project root (git-ignored, it holds an absolute
-path) and fill in the path.
+`config/mcp.example.json` shows how to register both Libre Terminal's audited `/x/*` MCP server (`libre-terminal`, running `terminal/mcp_server.py` / `launcher.py mcp` with `sources`, `as_of`, units, and plausibility checks) and OpenBB's raw MCP server (`openbb-mcp`, installed in `.venv-v5`) with an MCP-compatible client: copy it to `.mcp.json` in the project root (git-ignored, it holds an absolute path) and fill in the path.
+
+The same audited `/x/*` views can also be queried from the shell via `launcher.py query <view> [key=value ...] [--json|--csv|--text]` (or `launcher.py query --list`).

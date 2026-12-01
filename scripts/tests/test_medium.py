@@ -96,10 +96,11 @@ def ago(n):
     return (today - dt.timedelta(days=n)).isoformat()
 
 
-m1, m2 = c.minus_months(today, 1).strftime("%Y-%m"), c.minus_months(today, 2).strftime("%Y-%m")
-monthly = {"US": [(c.minus_months(today, k).strftime("%Y-%m"), 4.0) for k in range(14, 0, -1)],
-           "GB": [(c.minus_months(today, k).strftime("%Y-%m"), 5.0 if k > 6 else 4.5) for k in range(14, 0, -1)]}
 daily = {"US": [(ago(n), 4.0 if n > 12 else 3.75) for n in range(400, 4, -7)]}
+anchor = dt.date.fromisoformat(daily["US"][-1][0])
+m1 = c.minus_months(anchor, 1).strftime("%Y-%m")
+monthly = {"US": [(c.minus_months(anchor, k).strftime("%Y-%m"), 4.0) for k in range(14, 0, -1)],
+           "GB": [(c.minus_months(anchor, k).strftime("%Y-%m"), 5.0 if k > 6 else 4.5) for k in range(14, 0, -1)]}
 saved = c._bis_policy, c._bis_policy_daily
 try:
     c._cache.clear()

@@ -168,8 +168,11 @@ DASHBOARDS = [
         T("Estimates", rows=[
             [X("earnings", 18, 22, title="Earnings: expected vs reported"), X("earnings_release", 22, 22, title="Earnings release (SEC 8-K, exhibit 99.1)")],
             [X("earnings_history", 20, 16, title="EPS surprise history"), X("consensus", 20, 16, title="Consensus and revisions")],
-            [W("equity/estimates/price_target", 20, 14, title="Analyst actions", **ANALYST_ACTIONS), W("equity/estimates/consensus", 20, 14, title="Analyst consensus")],
-            [W("yfinance/estimates/eps_revisions", 20, 12, title="EPS estimate revisions: analysts raising vs cutting (7 and 30 days)"), LIB("More estimates", ["rest:yfinance/estimates/*", "rest:equity/estimates/*"], w=20, h=12)]]),
+            [W("equity/estimates/price_target", 20, 14, title="Analyst actions", **ANALYST_ACTIONS),
+             X("consensus", 20, 14, source="nasdaq", title="Extended EPS consensus (4FY / 5Q)",
+               cols=["period", "eps", "eps_low", "eps_high", "eps_n", "eps_growth", "up_30d", "down_30d"])],
+            [W("yfinance/estimates/eps_revisions", 20, 12, title="EPS estimate revisions: analysts raising vs cutting (7 and 30 days)"),
+             LIB("More estimates", ["rest:yfinance/estimates/*", "rest:equity/estimates/*"], w=20, h=12)]]),
         T("Price & Peers", rows=[[X("chart", 40, 24, compare="^GSPC", view="pct", period="1Y")],
                                  [X("comps", 40, 18)], [W("equity/fundamental/metrics", 20, 14), W("equity/price/quote", 20, 14)],
                                  [W("equity/profile", 20, 14, title="Company profile"), W("x:risk_stats", 20, 14, wid="x_peer_risk")]],

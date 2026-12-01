@@ -95,6 +95,7 @@ from .equity.earnings import (  # noqa: F401
     _saved_cons, _yahoo_quarter_chart, _summary_revenue, _opt_leg_price, _parse_option_chain,
     _implied_move, _options_chain, _earn_model, _eps_txt, _pct_txt, _range_txt, _earn_sources,
     earnings_call_link, earnings, earnings_reports, earnings_release, earnings_history, consensus,
+    _parse_fiscal_month, _nasdaq_forecast,
 )
 from .equity.filings import (  # noqa: F401
     COMPARE_GROUPS, GROUP_OPTIONS, FACTS, FACT_OPTIONS, _facts, DERIVED, MEASURES, MEASURE_OPTIONS,
@@ -179,6 +180,8 @@ def static_sources(name, params=None):
         return [yahoo_source(_syms(p.get("symbols") or STARTER_WATCHLIST, 80))]
     if name == "earnings_release":
         return [src("SEC", "earnings releases: Form 8-K, Item 2.02", "https://www.sec.gov/edgar/search/")]
+    if name == "consensus" and str(p.get("source") or "").strip().lower() == "nasdaq":
+        return [src("Nasdaq", "Zacks consensus EPS forecast (up to 4 fiscal years and 5 quarters)", "https://www.nasdaq.com/market-activity/earnings")]
     if name in ("earnings", "earnings_history", "consensus", "earnings_reports"):
         return [src("Yahoo Finance", "consensus estimates, reported EPS and revenue, prices", YAHOO_URL)] + \
             ([src("Nasdaq", "report timing and fiscal quarter (earnings calendar)", "https://www.nasdaq.com/market-activity/earnings"),

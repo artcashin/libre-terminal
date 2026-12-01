@@ -992,9 +992,14 @@
     }
     function exportItems() {
       var name = title.textContent || def.name, out = [], srcLine = T.sourceLine(sources());
+      var attrOn = T.pngAttribution ? T.pngAttribution() : true;
       var chartShown = plotNode && ((def.type === "chart" && item.view !== "table") || item.view === "chart");
       if (chartShown) {
-        out.push({ label: "Download chart (PNG)", onClick: function () { T.exportPNG(plotNode, name, T.fileName(name, "png"), srcLine); } });
+        out.push({ label: "Download chart (PNG)", onClick: function () { T.exportPNG(plotNode, name, T.fileName(name, "png"), srcLine, { attribution: attrOn }); } });
+        out.push({ label: (attrOn ? "✓ " : "") + "Include Libre Terminal footer", onClick: function () {
+          if (T.setPngAttribution) T.setPngAttribution(!attrOn);
+          T.toast(!attrOn ? "Chart PNG footer enabled" : "Chart PNG footer hidden");
+        } });
         out.push({ label: "Download chart data (CSV)", onClick: function () { T.download(T.fileName(name, "csv"), withSource(chartCSV(",")), "text/csv"); } });
         out.push({ label: "Copy chart data", onClick: function () { T.copyText(withSource(chartCSV("\t")), "Chart data"); } });
       } else if (tv) {

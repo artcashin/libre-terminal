@@ -1,0 +1,275 @@
+"""Local MCP server (terminal/mcp_server.py) and the headless CLI (launcher.py query / mcp), against a real UI server on a free
+loopback port whose views are replaced by offline fakes (no backends, no network)."""
+
+import csv
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+
+from _common import ROOT, check, done
+
+import composite
+import mcp_server as M
+import server
+
+# ---- fake views, inside the envelope (strict contract mode is on in the tests)
+SRC = [{"name": "Yahoo Finance", "detail": "test fixture", "url": "https://finance.yahoo.com/"}]
+seen = {}
+
+
+def fake_snapshot(symbol="AAPL", **_):
+    seen["snapshot"] = dict(symbol=symbol, **_)
+    return {"content": f"## {symbol}\n\nA fixture company.", "as_of": "2026-11-27", "currency": "USD", "sources": SRC}
+
+
+def fake_consensus(symbol="AAPL", **_):
+    seen["consensus"] = dict(symbol=symbol, **_)
+    rows = [{"period": f"Q{i}", "eps": 1.0 + i, "rev": 100.0 + i, "eps_n": 10, "date": f"2026-0{i}-15"} for i in range(1, 6)]
+    return {"results": rows, "as_of": "2026-11-27", "currency": "USD", "convention": "per share, reporting currency", "sources": SRC}
+
+
+def fake_bands(symbol="AAPL", measure="pe", years="5", **_):
+    seen["valuation_bands"] = dict(symbol=symbol, measure=measure, years=years, **_)
+    xs = [f"2025-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(500)]
+    trace = {"name": "P/E", "type": "scatter", "x": xs, "y": [20.0 + i / 100 for i in range(500)]}
+    band = {"name": "Mean", "type": "scatter", "x": [xs[0], xs[-1]], "y": [25.0, 25.0]}
+    return {"data": [trace, band], "layout": {"title": {"text": f"{symbol} P/E bands"}}, "as_of": "2025-12-28", "sources": SRC,
+            "symbol": symbol}
+
+
+def fake_policy(currency="USD", **_):
+    rows = [{"meeting": f"2027-0{i}-15", "implied": 4.0 - i * 0.1, "change_bp": -10 * i, "note": "a, \"quoted\" cell"} for i in range(1, 7)]
+    return {"results": rows, "as_of": "2026-11-27", "as_of_na": None, "sources": [{"name": "Fixture OIS", "detail": currency, "url": "https://example.org/"}],
+            "notes": ["Implied from overnight index swaps."]}
+
+
+def fake_boom(**_):
+    raise composite.CompositeError("Upstream refused https://api.example.org/q?apikey=SECRETSECRET123 (HTTP 500)", kind="upstream")
+
+
+composite.ROUTES.update({"snapshot": fake_snapshot, "consensus": fake_consensus, "valuation_bands": fake_bands,
+                         "policy_path_table": fake_policy, "boom_view": fake_boom})
+
+
+class Srv(server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+httpd = Srv(("127.0.0.1", 0), server.Handler)
+port = httpd.server_address[1]
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+
+def rpc(method, params=None, mid=1, p=None):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if mid is not None:
+        msg["id"] = mid
+    if params is not None:
+        msg["params"] = params
+    return M.handle_request(msg, port=port if p is None else p)
+
+
+def call(name, args=None, p=None):
+    r = rpc("tools/call", {"name": name, "arguments": args or {}}, p=p)
+    res = r["result"]
+    return res, json.loads(res["content"][0]["text"])
+
+
+# ---- protocol
+r = rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})
+check(r["jsonrpc"] == "2.0" and r["id"] == 1, "initialize answers with the same id")
+check(r["result"]["protocolVersion"] == "2025-03-26", "known protocol version echoed")
+check(r["result"]["capabilities"] == {"tools": {}} and r["result"]["serverInfo"]["name"] == "libre-terminal", "capabilities and server info")
+check(rpc("initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == "2024-11-05", "unknown protocol version falls back")
+check(rpc("notifications/initialized", mid=None) is None, "notification gets no answer")
+check(rpc("ping")["result"] == {}, "ping")
+check(rpc("no/such")["error"]["code"] == -32601, "unknown method -32601")
+check(rpc("tools/call", {"name": "nope", "arguments": {}})["error"]["code"] == -32602, "unknown tool -32602")
+check(rpc("tools/call", {"name": "company_snapshot", "arguments": "AAPL"})["error"]["code"] == -32602, "arguments must be an object")
+
+tools = rpc("tools/list")["result"]["tools"]
+names = [t["name"] for t in tools]
+check(len(tools) == 12 and len(set(names)) == 12, f"12 tools listed ({names})")
+check(set(names) == {"list_views", "query_view", "company_snapshot", "company_comps", "company_consensus", "company_earnings",
+                     "company_valuation", "market_board", "global_yields", "policy_path", "bond_lookup", "market_news"}, "tool names")
+for t in tools:
+    s = t["inputSchema"]
+    ok = (s.get("type") == "object" and isinstance(s.get("properties"), dict) and set(s.get("required", [])) <= set(s["properties"])
+          and all(isinstance(v, dict) and v.get("type") for v in s["properties"].values()) and t.get("description"))
+    check(ok, f"{t['name']}: a valid input schema and a description")
+check(json.loads(json.dumps(tools)) == tools, "tool list is plain JSON")
+
+# stdio loop: parse error, notification silence, one line per answer
+inp = io.StringIO('{"jsonrpc":"2.0","id":7,"method":"ping"}\nnot json\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n\n')
+out = io.StringIO()
+M.serve_stdio(port=port, stdin=inp, stdout=out)
+lines = out.getvalue().splitlines()
+check(len(lines) == 2, f"two answers for ping + bad line, none for the notification ({lines})")
+check(json.loads(lines[0]) == {"jsonrpc": "2.0", "id": 7, "result": {}}, "ping over stdio")
+check(json.loads(lines[1])["error"]["code"] == -32700 and json.loads(lines[1])["id"] is None, "invalid JSON -32700")
+
+# ---- list_views (offline)
+res, views = call("list_views")
+check(not res["isError"] and len(views["views"]) >= 45, f"list_views: {len(views['views'])} /x/ views")
+by = {v["view"]: v for v in views["views"]}
+check(by["snapshot"]["coverage"] == "global" and by["bond_lookup"]["coverage"] == "us_only" and by["policy_path_table"]["coverage"] == "set",
+      "coverage from the contract")
+check(any(p["name"] == "symbol" and p["default"] == "AAPL" for p in by["snapshot"]["params"]), "params with defaults")
+check(any(p.get("options") for p in by["policy_path_table"]["params"]), "params with options")
+check(all(v["category"] and v["name"] for v in views["views"]), "every view has a name and category")
+res, few = call("list_views", {"category": "rates"})
+check(0 < len(few["views"]) < len(views["views"]) and all("rates" in v["category"].lower() for v in few["views"]), "category filter")
+
+# ---- views through the real server
+res, snap = call("company_snapshot", {"symbol": "MSFT"})
+check(not res["isError"] and snap["view"] == "snapshot" and "MSFT" in snap["content"], "company_snapshot")
+check(snap["as_of"] == "2026-11-27" and snap["currency"] == "USD" and snap["sources"][0]["name"] == "Yahoo Finance", "audited fields kept")
+check(snap.get("delayed") and snap["status"] == "ok", "delayed and status kept")
+check(seen["snapshot"]["symbol"] == "MSFT", "symbol passed")
+
+res, cons = call("company_consensus", {"symbol": "SAP.DE", "source": "nasdaq"})
+check(not res["isError"] and seen["consensus"] == {"symbol": "SAP.DE", "source": "nasdaq"}, f"consensus passes source ({seen['consensus']})")
+check(cons["total_rows"] == 5 and cons["truncated"] is False and cons["convention"].startswith("per share"), "consensus table and convention")
+res, bad = call("company_consensus", {"symbol": "AAPL", "source": "elsewhere"})
+check(res["isError"] and "source" in bad["error"]["message"], "consensus source outside the list refused")
+res, bad = call("company_snapshot", {})
+check(res["isError"] and "symbol" in bad["error"]["message"], "missing required argument refused")
+res, bad = call("company_snapshot", {"symbol": "AAPL", "bogus": 1})
+check(res["isError"] and "bogus" in bad["error"]["message"], "unknown argument refused")
+
+res, val = call("company_valuation", {"symbol": "AAPL", "metric": "ev_ebitda", "years": 10})
+check(not res["isError"] and seen["valuation_bands"]["measure"] == "ev_ebitda" and seen["valuation_bands"]["years"] == "10", "metric -> measure, years")
+summ = val["chart_summary"]
+check(summ["title"] == "AAPL P/E bands" and summ["traces"][0]["points"] == 500, "chart summarised with point count")
+check(summ["traces"][0]["first"] == ["2025-01-01", 20.0] and summ["traces"][0]["last"][0] == "2025-18-24", "first and last points")
+check("figure" not in val and "data" not in val and len(res["content"][0]["text"]) < 3000, "no raw 500-point arrays without include_figure")
+check(val["symbol"] == "AAPL", "small scalar extras kept")
+res, valf = call("company_valuation", {"symbol": "AAPL", "include_figure": True})
+check(len(valf["figure"]["data"][0]["y"]) == 500 and valf["figure"]["layout"]["title"]["text"] == "AAPL P/E bands", "full figure on request")
+
+res, q = call("query_view", {"view": "policy_path_table", "params": {"currency": "EUR"}, "limit": 2})
+check(not res["isError"] and len(q["results"]) == 2 and q["total_rows"] == 6 and q["truncated"] is True, "query_view limit truncates")
+check(q["notes"] == ["Implied from overnight index swaps."] and q["sources"][0]["detail"] == "EUR", "notes and params passed")
+res, pp = call("policy_path", {"currency": "GBP"})
+check(not res["isError"] and pp["total_rows"] == 6 and pp["sources"][0]["detail"] == "GBP", "policy_path")
+
+# ---- security: a view name is checked before any request
+calls = []
+
+
+class _NoOpen:
+    def open(self, *a, **k):
+        calls.append(a)
+        raise AssertionError("must not be called")
+
+
+real_opener, M._OPENER = M._OPENER, _NoOpen()
+try:
+    for bad_view in ("../api/state", "snapshot?x=1", "snapshot#x", "Snapshot", "", "a/b", "snapshot\n"):
+        res, err = call("query_view", {"view": bad_view})
+        check(res["isError"] and err["error"]["kind"] == "input", f"view {bad_view!r} refused")
+    try:
+        M.query("../api/state", port=port)
+        check(False, "query refuses a path")
+    except ValueError:
+        check(True, "query raises ValueError for a path")
+    for bad_param in ("a&b", "symbol\n"):
+        res, err = call("query_view", {"view": "snapshot", "params": {bad_param: "1"}})
+        check(res["isError"], f"parameter name {bad_param!r} refused")
+finally:
+    M._OPENER = real_opener
+check(not calls, "no request sent for a refused view")
+
+# ---- optional None limits never crash tools/call
+res, qn = call("query_view", {"view": "snapshot", "limit": None})
+check(not res["isError"] and qn["view"] == "snapshot", "query_view with limit=None uses default")
+res, mn = call("market_news", {"limit": None})
+check(not res["isError"] and mn["view"] == "news", "market_news with limit=None uses default")
+
+# ---- errors: redacted, typed
+res, err = call("query_view", {"view": "boom_view"})
+text = res["content"][0]["text"]
+check(res["isError"] and "SECRETSECRET123" not in text and err["error"]["kind"] == "upstream" and err["error"]["status"] == 502, "server error redacted")
+qe = M.error_from_body(502, json.dumps({"error": {"kind": "upstream", "message": "bad apikey=SECRETSECRET123 here"},
+                                          "sources": SRC}).encode())
+check(isinstance(qe, M.QueryError) and "SECRETSECRET123" not in str(qe) and qe.kind == "upstream" and qe.sources == SRC, "client redacts too")
+qe_q = M.error_from_body(502, json.dumps({"detail": "err", "sources": [{"name": "S", "detail": 'apikey=abc"def', "url": ""}]}).encode())
+check(isinstance(qe_q, M.QueryError) and "abc" not in qe_q.sources[0]["detail"] and "REDACTED" in qe_q.sources[0]["detail"], "redact_obj handles quotes in sources")
+check(M.error_from_body(500, b"<html>oops</html>").kind == "internal", "non-JSON error body")
+
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+closed = s.getsockname()[1]
+s.close()
+res, err = call("company_snapshot", {"symbol": "AAPL"}, p=closed)
+check(res["isError"] and "Start.cmd" in err["error"]["message"] and str(closed) in err["error"]["message"], "not running: actionable message")
+
+# ---- helpers
+check(M.default_ui_port() > 0, "default port")
+os.environ["TERMINAL_UI_PORT"] = "7123"
+check(M.default_ui_port() == 7123, "TERMINAL_UI_PORT honoured")
+del os.environ["TERMINAL_UI_PORT"]
+try:
+    M.format_csv({"content": "x"})
+    check(False, "csv of a text view refused")
+except ValueError:
+    check(True, "csv of a text view raises ValueError")
+txt = M.format_text("valuation_bands", fake_bands())
+check("P/E" in txt and "500 points" in txt and "As of: 2025-12-28" in txt, "text summary of a chart")
+c = M.compact_payload("x", {"results": list(range(900)), "sources": []}, limit=10_000)
+check(len(c["results"]) == 500 and c["truncated"], "limit clamped to 500")
+
+# ---- CLI
+env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+LAUNCHER = str(ROOT / "scripts" / "launcher.py")
+
+
+def cli(*args):
+    p = subprocess.run([sys.executable, LAUNCHER, "query", *args, "--ui-port", str(port)], capture_output=True, env=env, timeout=120)
+    return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
+
+
+code, out, err = cli("--list")
+check(code == 0 and "snapshot" in out and "bond_lookup" in out and len(out.splitlines()) >= 45, f"query --list ({code}, {err[-200:]})")
+code, out, err = cli("snapshot", "symbol=AAPL", "--json")
+j = json.loads(out)
+check(code == 0 and j["view"] == "snapshot" and j["as_of"] == "2026-11-27" and j["sources"], "query --json")
+code, out, err = cli("policy_path_table", "currency=USD", "--csv")
+rows = list(csv.DictReader(io.StringIO(out, newline="")))
+check(code == 0 and len(rows) == 6 and rows[0]["meeting"] == "2027-01-15" and rows[0]["note"] == 'a, "quoted" cell', f"query --csv parses ({out[:120]!r})")
+check(not out.startswith("#"), "no comment lines in the CSV")
+code, out, err = cli("snapshot", "symbol=AAPL", "--text")
+check(code == 0 and "Sources:" in out and "As of:" in out and "AAPL" in out, "query --text footer")
+code, out, err = cli("snapshot", "symbolAAPL")
+check(code == 2 and "key=value" in err, "malformed parameter exits 2")
+code, out, err = cli("snapshot", "symbol=AAPL", "--csv")
+check(code == 1 and "table" in err and not out, "csv of a text view exits 1")
+code, out, err = cli("boom_view")
+check(code == 1 and "SECRETSECRET123" not in err and err.strip(), "CLI error redacted on stderr")
+code, out, err = cli("../api/state")
+check(code == 1 and not out, "CLI refuses a path as view")
+
+# ---- MCP over stdio, end to end: stdout carries only JSON-RPC lines
+feed = "\n".join(json.dumps(m) for m in (
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "company_snapshot", "arguments": {"symbol": "AAPL"}}})) + "\n"
+for argv in ([LAUNCHER, "mcp", "--ui-port", str(port)], [str(ROOT / "terminal" / "mcp_server.py"), "--ui-port", str(port)]):
+    p = subprocess.run([sys.executable, *argv], input=feed.encode("utf-8"), capture_output=True, env=env, timeout=120)
+    got = [json.loads(x) for x in p.stdout.decode("utf-8").splitlines()]
+    check(p.returncode == 0 and [g["id"] for g in got] == [1, 2, 3], f"{argv[0].rsplit(chr(92), 1)[-1]} mcp over stdio ({p.stderr[-300:]!r})")
+    check(len(got[1]["result"]["tools"]) == 12 and not got[2]["result"]["isError"], "tools listed and called over stdio")
+
+# ---- MCP config example
+cfg = json.loads((ROOT / "config" / "mcp.example.json").read_text(encoding="utf-8"))
+check(list(cfg["mcpServers"])[0] == "libre-terminal" and "openbb" in cfg["mcpServers"], "config lists libre-terminal first and openbb")
+lt = cfg["mcpServers"]["libre-terminal"]
+check(lt["type"] == "stdio" and any("mcp_server.py" in a for a in lt["args"]), "libre-terminal entry runs terminal/mcp_server.py")
+
+httpd.shutdown()
+done("test_mcp_cli")

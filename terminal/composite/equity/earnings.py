@@ -673,9 +673,82 @@ def _named_ccy(rows):
     return named.pop() if len(named) == 1 else ""
 
 
-def consensus(symbol="AAPL", **_):
-    """Consensus by period (this and next quarter and fiscal year): EPS and revenue, and how EPS consensus has moved."""
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+
+
+def _parse_fiscal_month(label):
+    """Nasdaq's fiscal period end ("Sep 2027", "Dec 2026") as (year, month), or None."""
+    m = re.fullmatch(r"\s*([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{4})\s*", str(label or ""))
+    if not m or m.group(1).lower() not in _MONTHS:
+        return None
+    return int(m.group(2)), _MONTHS[m.group(1).lower()]
+
+
+def _nasdaq_symbol(sym):
+    """Nasdaq writes share classes with a dot (BF.B), Yahoo with a dash (BF-B)."""
+    return re.sub(r"-([A-Z])$", r".\1", sym)
+
+
+def _nasdaq_forecast(sym):
+    """Nasdaq's Zacks consensus EPS forecast for one U.S. company: {"quarterly": rows, "yearly": rows}, kept an hour."""
+    nsym = _nasdaq_symbol(sym)
+
+    def run():
+        body = C.fetch(f"https://api.nasdaq.com/api/analyst/{urllib.parse.quote(nsym)}/earnings-forecast", provider="nasdaq", parse="json", timeout=20)
+        body = body if isinstance(body, dict) else {}
+        status = body.get("status") if isinstance(body.get("status"), dict) else {}
+        data = body.get("data") if status.get("rCode") == 200 and isinstance(body.get("data"), dict) else {}
+
+        def rows(k):
+            part = data.get(k) if isinstance(data.get(k), dict) else {}
+            return [r for r in part.get("rows") or [] if isinstance(r, dict)] if isinstance(part.get("rows"), list) else []
+        return {"quarterly": rows("quarterlyForecast"), "yearly": rows("yearlyForecast")}
+    return C.cached(("nasdaq_forecast", sym), 3600, run)
+
+
+def _nasdaq_count(x):
+    v = C.num(x)
+    return int(round(v)) if v is not None and v >= 0 else None
+
+
+def _nasdaq_consensus(sym):
+    """Consensus EPS for up to 5 fiscal quarters and 4 fiscal years from Nasdaq / Zacks, in USD. EPS growth is only set
+    against Nasdaq's own row for the same period a year earlier (positive EPS), never against another source's figures."""
+    C.us_only(sym, "Nasdaq extended EPS forecasts")
+    raw = C._nasdaq_forecast(sym)
+    if not (raw.get("quarterly") or raw.get("yearly")):
+        raise C.CompositeError(f"Nasdaq has no multi-period EPS forecast for '{sym}'.", kind="not_covered")
+    rows = []
+    for kind, prefix in (("quarterly", "Q"), ("yearly", "FY")):
+        earlier = {}                               # (year, month) -> EPS of an earlier row of this kind
+        for r in raw.get(kind) or []:
+            end = str(r.get("fiscalEnd") or "").strip()
+            ym, eps = _parse_fiscal_month(end), C.num(r.get("consensusEPSForecast"))
+            prev = earlier.get((ym[0] - 1, ym[1])) if ym else None
+            growth = (eps - prev) / prev if eps is not None and prev is not None and prev > 0 else None
+            if ym and ym not in earlier:
+                earlier[ym] = eps
+            rows.append({"period": f"{prefix} {end}", "eps": eps, "eps_low": C.num(r.get("lowEPSForecast")), "eps_high": C.num(r.get("highEPSForecast")),
+                         "eps_n": _nasdaq_count(r.get("noOfEstimates")), "eps_growth": growth, "rev": None, "rev_low": None, "rev_high": None,
+                         "rev_n": None, "rev_growth": None, "eps_chg_7d": None, "eps_chg_30d": None, "eps_chg_90d": None, "up_7d": None,
+                         "down_7d": None, "up_30d": _nasdaq_count(r.get("up")), "down_30d": _nasdaq_count(r.get("down"))})
+    page = f"https://www.nasdaq.com/market-activity/stocks/{urllib.parse.quote(_nasdaq_symbol(sym).lower())}/earnings"
+    return {"results": rows, "currency": "USD",
+            "convention": "EPS per share in USD (Nasdaq / Zacks consensus; 4-week revisions; revenue not published by Nasdaq)",
+            "as_of_na": "Nasdaq / Zacks gives its consensus forecast no publication date: these are its current figures.",
+            "notes": ["Nasdaq / Zacks U.S. consensus in USD (4-week revision counts; revenue forecasts not published by Nasdaq)."],
+            "sources": [C.src("Nasdaq", "Zacks consensus EPS forecast (up to 4 fiscal years and 5 quarters)", page)]}
+
+
+def consensus(symbol="AAPL", source="yahoo", **_):
+    """Consensus by period. Yahoo Finance (default, any listing): this and next quarter and fiscal year, EPS and revenue,
+    and how the EPS consensus has moved. Nasdaq / Zacks (U.S. listings): EPS for up to 5 quarters and 4 fiscal years."""
     sym = (C._syms(symbol, 1) or ["AAPL"])[0]
+    src_key = str(source or "yahoo").strip().lower()
+    if src_key not in ("yahoo", "nasdaq"):
+        raise C.CompositeError("source must be 'yahoo' or 'nasdaq'.", kind="input")
+    if src_key == "nasdaq":
+        return _nasdaq_consensus(sym)
     raw = C._est_raw(sym)
     eps, rev, trend, revs = ({str(r.get("period")): r for r in raw[k]} for k in ("eps", "rev", "trend", "revs"))
     rows = []
