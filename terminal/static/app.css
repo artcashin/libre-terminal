@@ -191,6 +191,32 @@ body.grid-dragging iframe { pointer-events: none !important; }
 .md h1 { font-size: 18px; } .md h2 { font-size: 16px; } .md h3 { font-size: 14px; } .md h4 { font-size: 13px; }
 .md p { margin: 6px 0; }
 .stale-note { color: var(--warn, #d9a441); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.info-note { color: var(--text-2, var(--muted)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* the footer: one line, short items, details on click (widgets.js T.renderFooter) */
+.w-foot { overflow: hidden; align-items: center; }
+.w-foot.has-details { cursor: pointer; }
+.w-foot.has-details:hover { color: var(--text-2, var(--muted)); background: var(--surface-2); }
+.w-foot:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+/* when space runs out, the units clip before a warning does */
+.w-foot .foot-grow { min-width: 0; flex: 0 3 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w-foot .foot-warn { min-width: 4em; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pop.notes-pop { overflow-y: auto; }
+.w-foot .conv-note { color: var(--muted); }
+.w-foot .count-note { flex: none; white-space: nowrap; }
+.w-foot .as-of { margin-left: auto; flex: none; white-space: nowrap; }
+.notes-head { padding: 6px 8px 2px; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.notes-head:first-child { padding-top: 2px; }
+.notes-item a { color: var(--accent); }
+/* several footer notes: one chip (widgets.js T.renderFooter) */
+.notes-chip { flex: none; font: inherit; font-size: 11px; line-height: 15px; color: var(--text-2, var(--muted)); background: transparent;
+  border: 1px solid var(--hair); border-radius: 3px; padding: 0 5px; cursor: pointer; white-space: nowrap; }
+.notes-chip.warn { color: var(--warn, #d9a441); border-color: color-mix(in srgb, var(--warn, #d9a441) 45%, transparent); }
+.notes-chip:hover { background: var(--surface-3); }
+.notes-pop { padding: 6px 4px; overflow-y: auto; font-size: 12px; line-height: 1.45; }
+.notes-item { display: flex; gap: 8px; padding: 4px 8px; color: var(--text-2, var(--text)); white-space: normal; }
+.notes-item + .notes-item { border-top: 1px solid var(--hair); }
+.notes-item.warn .notes-mark { color: var(--warn, #d9a441); }
+.notes-mark { flex: none; width: 12px; color: var(--muted); }
 .cache-note { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .delay-note { color: var(--muted); border: 1px solid var(--hair); border-radius: 3px; padding: 0 4px; white-space: nowrap; cursor: help; }
 iframe.dark-doc { filter: invert(0.9) hue-rotate(180deg); }
@@ -325,7 +351,6 @@ iframe.dark-doc { filter: invert(0.9) hue-rotate(180deg); }
 .w-strip:empty { display: none; }
 .w-strip .ptabs button { padding: 1px 7px; font-size: 11px; }
 .w-strip .sep { width: 1px; height: 14px; background: var(--hair); }
-.w-foot .src-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
 
 /* ---------- package 3: column picker, quick guide, narrow windows ---------- */
 .col-pick .col-opt { display: flex; align-items: center; gap: 8px; cursor: pointer; }

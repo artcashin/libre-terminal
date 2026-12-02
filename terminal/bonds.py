@@ -320,6 +320,30 @@ def wall_points(facts):
     return end, filed, cik, pts
 
 
+# Tagged in every 10-K balance sheet: says which fiscal year the company's latest 10-K covers
+LATEST_10K_TAG = "Assets"
+
+
+def latest_10k_filed(facts):
+    """Filing date (YYYY-MM-DD) of the latest original 10-K (amendments left out) in the facts read for LATEST_10K_TAG, or
+    None. The filing date, not the period: SEC's instantaneous facts can carry a 10-K's prior-year comparative (TTWO's
+    10-K filed 2026-05-22 answers Assets as of 2025-03-31)."""
+    dates = [str(x.get("reported_date") or "")[:10] for x in _k10((facts or {}).get(LATEST_10K_TAG))
+             if not str(x.get("form") or "").upper().endswith("/A") and x.get("reported_date")]
+    return max(dates) if dates else None
+
+
+def wall_is_stale(filed, latest):
+    """Is a maturity schedule from the 10-K filed on `filed` older than the latest 10-K (filed on `latest`)? More than 300
+    days apart: a later annual report exists (10-Ks come once a year). TTWO 2026-12: schedule filed 2018-05-18, latest 10-K
+    filed 2026-05-22 -> stale, never drawn as the years ahead."""
+    import datetime as dt
+    try:
+        return (dt.date.fromisoformat(latest[:10]) - dt.date.fromisoformat(filed[:10])).days > 300
+    except (TypeError, ValueError):
+        return False
+
+
 def _wall_sources(sym, cik=None):
     edgar = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik or sym}"
     return [C.src("SEC", "XBRL LongTermDebtMaturitiesRepaymentsOfPrincipal... (latest 10-K)", edgar + "&type=10-K"),
@@ -334,7 +358,7 @@ def maturity_wall(company="AAPL", **_):
 
     def run():
         out, failed, first = {}, [], None
-        for tag, _ in WALL:
+        for tag, _ in WALL + [(LATEST_10K_TAG, "")]:
             try:
                 out[tag] = C.api(C.V5, "equity/compare/company_facts", provider="sec", symbol=sym, fact=tag, instantaneous="true") or []
             except C.CompositeError as e:
@@ -343,13 +367,19 @@ def maturity_wall(company="AAPL", **_):
                     continue
                 failed.append(tag)
                 first = first or e
-        if failed and len(failed) == len(WALL):
+        if failed and len([t for t in failed if t != LATEST_10K_TAG]) == len(WALL):
             raise first                                   # an SEC outage is never saved as "no maturities"
         return C.Partial(out, [f"SEC {t}" for t in failed]) if failed else out
-    got = wall_points(C.cached_disk(C.disk_name("debtwall_", sym), 12 * 3600, run))
+    facts = C.cached_disk(C.disk_name("debtwall2_", sym), 12 * 3600, run)
+    got = wall_points(facts)
     if not got:
         raise C.CompositeError(f"No debt maturity schedule in {sym}'s SEC filings (non-U.S. filers and companies that do not tag it have none).")
     end, filed, cik, pts = got
+    latest = latest_10k_filed(facts)
+    if latest and filed and wall_is_stale(filed, latest):
+        raise C.CompositeError(f"{sym} last tagged its debt maturities in the 10-K for the fiscal year ended {end} (filed {filed}); its later "
+                               f"10-Ks (latest filed {latest}) do not tag them, so there is no current maturity wall. The latest 10-K's debt "
+                               "note has the schedule (filings: source menu).", kind="not_covered")
     fy = int(end[:4])
     xs = [f"{lab} (FY{fy + i + 1})" if i < 5 else f"{lab} (after FY{fy + 5})" for i, (lab, _) in enumerate(pts)]
     ys = [None if v is None else round(v / 1e9, 3) for _, v in pts]

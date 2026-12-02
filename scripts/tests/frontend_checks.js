@@ -513,7 +513,45 @@ window.__fcPromise = (async function (T) {
     ok(T.asOfText(null, "10:00").text === "updated 10:00", "a raw backend answer keeps the fetch time");
     var f1 = document.createElement("div");
     T.renderTrust(f1, { stale: "Old copy", notes: ["Old copy", "Euro area rate substituted for Germany"], status: "stale" });
-    ok((f1.textContent.match(/Old copy/g) || []).length === 1 && /ⓘ Euro area rate substituted for Germany/.test(f1.textContent), "notes drawn once each, generically");
+    var c1 = f1.querySelector(".notes-chip");
+    ok(c1 && /notes-chip warn/.test(c1.className) && c1.textContent === "+1" && f1.querySelector(".stale-note").textContent === "⚠ Old copy"
+      && (c1.title.match(/Old copy/g) || []).length === 1 && /ⓘ Euro area rate substituted for Germany/.test(c1.title) && !f1.querySelector(".info-note"),
+      "a warning and a note: the warning in words, the rest counted (+1), each note once in the list");
+    ok(f1.getAttribute("tabindex") === "0" && f1.getAttribute("role") === "button", "the footer is reachable by keyboard");
+    c1.click();
+    var pop1 = document.querySelector("#pop-root .notes-pop");
+    ok(pop1 && pop1.querySelectorAll(".notes-item").length === 2 && pop1.querySelector(".notes-item.warn") && /Euro area rate/.test(pop1.textContent),
+      "the footer opens the full list, warnings marked");
+    c1.click();
+    ok(!document.querySelector("#pop-root .notes-pop"), "a second click closes the details");
+    f1.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    ok(document.querySelector("#pop-root .notes-pop"), "Enter opens the details");
+    if (T.closePop) T.closePop();
+    var fU = document.createElement("div");
+    T.renderFooter(fU, {}, { conv: "x" }, { sources: [{ name: "Bad", url: "javascript:alert(1)" }] });
+    fU.click();
+    ok(!document.querySelector("#pop-root .notes-pop a"), "a source URL that is not http(s) is never a link");
+    if (T.closePop) T.closePop();
+    var f1b = document.createElement("div");
+    T.renderTrust(f1b, { notes: ["Q Sep 2026 left out: already reported on 2026-11-05.", "Yahoo skips Q Dec 2026, Nasdaq's current quarter."] });
+    ok(f1b.querySelector(".notes-chip") && f1b.querySelector(".notes-chip").textContent === "ⓘ 2 notes" && !/warn/.test(f1b.querySelector(".notes-chip").className),
+      "plain notes only: a calm chip, not a warning");
+    // the whole footer: units, a filtered count, the date; sources, counts and the full text only in the details panel
+    var f1d = document.createElement("div");
+    T.renderFooter(f1d, { convention: "unused", notes: ["Yahoo skips Q Dec 2026, Nasdaq's current quarter."] },
+      { conv: "EPS per share in USD", count: "4 of 21 rows", details: ["4 of 21 rows · 9 of 10 columns", "Source: Nasdaq"], latest: "2026-11-30" },
+      { asOf: { text: "updated 14:39", title: "" }, sources: [{ name: "Nasdaq", detail: "Zacks consensus", url: "https://www.nasdaq.com/" }] });
+    ok(/^ⓘ Yahoo skips/.test(f1d.children[0].textContent) && f1d.querySelector(".conv-note").textContent === "EPS per share in USD"
+      && f1d.querySelector(".count-note").textContent === "4 of 21 rows" && f1d.querySelector(".as-of").textContent === "latest 2026-11-30"
+      && !/Source|columns/.test(f1d.textContent), "footer line: note, units, filtered count, latest date; no source or column counts");
+    f1d.click();
+    var pop2 = document.querySelector("#pop-root .notes-pop");
+    ok(pop2 && /9 of 10 columns/.test(pop2.textContent) && /Source: Nasdaq/.test(pop2.textContent) && pop2.querySelector("a[href='https://www.nasdaq.com/']")
+      && /Units and conventions/.test(pop2.textContent), "clicking the footer opens the details: counts, sources linked, units");
+    if (T.closePop) T.closePop();
+    var f1c = document.createElement("div");
+    T.renderTrust(f1c, { notes: ["Yahoo skips Q Dec 2026, Nasdaq's current quarter."] });
+    ok(f1c.querySelector(".info-note") && /^ⓘ Yahoo skips/.test(f1c.textContent) && !f1c.querySelector(".stale-note"), "one plain note: shown as it is, calm colour");
     var f2 = document.createElement("div");
     T.renderTrust(f2, { status: "partial" });
     ok(/partial answer/.test(f2.textContent), "status partial without a note gets a badge");
@@ -525,11 +563,15 @@ window.__fcPromise = (async function (T) {
     T.renderTrust(f4, { status: "partial", stale: "Source not answering: showing the copy saved 2026-11-20 12:00 (30 h old)",
       notes: ["Partial answer: no data from FRED DGS2 just now (asked again within a minute)", "FRED's public download used instead: no FRED key is set",
               "Source not answering: showing the copy saved 2026-11-20 12:00 (30 h old)"] });
-    ok(/no data from FRED DGS2/.test(f4.textContent) && /public download used instead: no FRED key is set/.test(f4.textContent)
-      && (f4.textContent.match(/copy saved 2026-11-20/g) || []).length === 1, "partial, substitute and stale notes all drawn, once each");
+    var t4 = (f4.querySelector(".notes-chip") || {}).title || "";
+    ok(/no data from FRED DGS2/.test(t4) && /public download used instead: no FRED key is set/.test(t4)
+      && (t4.match(/copy saved 2026-11-20/g) || []).length === 1 && f4.querySelector(".notes-chip").textContent === "+2"
+      && /^⚠ Source not answering/.test(f4.querySelector(".stale-note").textContent),
+      "stale, partial and substitute: the first warning readable, the others counted, all listed once");
     var f5 = document.createElement("div");
     T.renderTrust(f5, { status: "fallback", notes: ["the last daily close used instead: the options chain has no underlying price"] });
     ok(/last daily close used instead/.test(f5.textContent) && !/substitute source/.test(f5.textContent), "fallback with its note: the note, not a bare badge");
+    ok(f5.querySelector(".stale-note") && /^⚠ /.test(f5.textContent), "a substituted answer's own note is a warning, not a calm note");
   })();
 
   ok(T.classifyError("CIK not found for symbol SAP.DE", 400, { source: "SEC", provider: "sec", symbol: "SAP.DE" }).cls === "covered", "CIK not found classifies as not covered");
@@ -1190,7 +1232,8 @@ window.__fcPromise = (async function (T) {
       // ---- Phase 3A: SWR footer vs failed-fetch stale, E1 honest alternative copy, and ? Help modal accuracy
       var footSwr = document.createElement("div");
       T.renderTrust(footSwr, { results: [1], cached: "Cached 2026-11-21 19:50 (10 min old) · refreshing", delayed: "Delayed prices from Yahoo Finance" });
-      ok(footSwr.querySelector(".cache-note") && /Cached .* · refreshing/.test(footSwr.querySelector(".cache-note").textContent)
+      ok(footSwr.querySelector(".cache-note") && footSwr.querySelector(".cache-note").textContent === "cached · refreshing"
+        && /Cached .* · refreshing/.test(footSwr.querySelector(".cache-note").title)
         && !footSwr.querySelector(".stale-note") && footSwr.textContent.indexOf("Source not answering") < 0 && footSwr.textContent.indexOf("⚠") < 0,
         "SWR cached note renders calmly without warning or 'Source not answering'");
       var footStale = document.createElement("div");
@@ -2284,6 +2327,87 @@ window.__fcPromise = (async function (T) {
     var fb = links.filter(function (a) { return /github\.com\/samlazs\/libre-terminal\/discussions/.test(a.href); })[0];
     ok(bug && fb, "sidebar has report-a-wrong-number and feedback links");
     ok(links.every(function (a) { return a.getAttribute("target") === "_blank" && /noopener/.test(a.getAttribute("rel") || ""); }), "sidebar links open in a new tab with noopener");
+  })();
+
+  // ---- 3-row schedule stays untransposed, transposed period headers & alignment, future end_date not as-of, controls strip fallback & error cleanup
+  await (async function () {
+    var cHost = document.createElement("div"), cMeta = null;
+    var cRows = [
+      { period: "Q Mar 2027 (+1q)", eps: 2.31, eps_n: 9, eps_growth: 8.22, eps_chg_30d: null, rev: 2e9, end_date: "2027-03-31", note: "Trend unreliable" },
+      { period: "FY Mar 2027 (0y)", eps: 2.61, eps_n: 14, eps_growth: 2.61, eps_chg_30d: 0.52, rev: 9.2e9, end_date: "2027-03-31", note: null },
+      { period: "FY Mar 2028 (+1y)", eps: 6.49, eps_n: 15, eps_growth: 1.49, eps_chg_30d: 0.15, rev: 9.2e9, end_date: "2028-03-31", note: null }
+    ];
+    var cDefs = [
+      { field: "period", headerName: "Period", cellDataType: "text", pinned: "left" },
+      { field: "eps", headerName: "EPS", cellDataType: "number" },
+      { field: "eps_n", headerName: "Analysts", cellDataType: "number" },
+      { field: "eps_growth", headerName: "EPS y/y", cellDataType: "number", formatterFn: "normalizedPercent" },
+      { field: "eps_chg_30d", headerName: "EPS 30d", cellDataType: "number", formatterFn: "normalizedPercent" },
+      { field: "rev", headerName: "Revenue", cellDataType: "number" },
+      { field: "end_date", headerName: "Period end", cellDataType: "dateString" },
+      { field: "note", headerName: "Note", cellDataType: "text" }
+    ];
+    var ctv = T.table(cHost, { data: cRows, colDefs: cDefs, onCount: function (_t, m) { cMeta = m; } });
+    ok(!ctv.isTransposed() && cHost.querySelectorAll("tbody tr").length === 3, "3-row consensus schedule opens horizontal (never auto-transposed)");
+    ok(cMeta && !cMeta.latest, "future forecast end_date (2028-03-31) is not reported as latest as-of date");
+    var firstNull = cHost.querySelector("tbody tr:first-child td.null");
+    ok(firstNull && /\bn\b/.test(firstNull.className), "blank cell in numeric column keeps right alignment (n null)");
+    ctv.setTranspose(true);
+    var ths = [].map.call(cHost.querySelectorAll("thead th"), function (th) { return th.textContent; });
+    ok(ths.join("|") === "Period|Q Mar 2027 (+1q)|FY Mar 2027 (0y)|FY Mar 2028 (+1y)", "flipped period table uses period names as headers, not #1/#2/#3");
+    ok(/\bn\b/.test(cHost.querySelectorAll("thead th")[1].className), "numeric-majority flipped table right-aligns value headers");
+    var tNull = cHost.querySelector("tbody td.null");
+    ok(tNull && /\bn\b/.test(tNull.className), "flipped numeric row right-aligns blank cells");
+    var pHost = document.createElement("div");
+    var ptv = T.table(pHost, { data: [{ name: "Acme", sector: "Tech", industry: "Software", country: "US", ceo: "Jane Doe", website: "acme.test" }] });
+    ok(ptv.isTransposed() && !/\bn\b/.test(pHost.querySelectorAll("thead th")[1].className), "single-row text record still auto-transposes with left-aligned Value header");
+
+    // controls-driven strip (EPS basis) reflects the rendered basis on fallback and clears on error
+    var origFetch = window.fetch, failNext = false;
+    window.fetch = function (u, o) {
+      if (String(u).indexOf("/__consensus_strip_test") < 0) return origFetch(u, o);
+      if (failNext) return Promise.resolve({ ok: false, status: 400, headers: new Headers({ "content-type": "application/json" }),
+        text: function () { return Promise.resolve(JSON.stringify({ detail: "U.S. listings only", user_message: true, error: { kind: "not_covered", message: "U.S. listings only" } })); } });
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }),
+        text: function () { return Promise.resolve(JSON.stringify({
+          results: [{ period: "Q Dec 2026 (0q)", eps: 100 }], controls: { basis: "gaap" },
+          notes: ["No Non-GAAP estimates on Yahoo for 7203.T: showing GAAP."], sources: [{ name: "Yahoo Finance" }]
+        })); } });
+    };
+    var cardDef = {
+      widgetId: "x_consensus_test", name: "Consensus", type: "table", endpoint: "/__consensus_strip_test",
+      params: [
+        { paramName: "symbol", value: "7203.T", type: "text" },
+        { paramName: "source", value: "yahoo", type: "text", show: false, options: [{ label: "Yahoo", value: "yahoo" }, { label: "Nasdaq", value: "nasdaq" }] },
+        { paramName: "basis", value: "", type: "text", show: false, options: [{ label: "GAAP", value: "gaap" }, { label: "Non-GAAP", value: "nongaap" }] }
+      ],
+      strip: [{ param: "source", kind: "param" }, { param: "basis", kind: "param", controls: true }]
+    };
+    var cardStage = document.createElement("div");
+    document.body.appendChild(cardStage);
+    var cCard = T.widget({
+      item: { uid: "ct-0", widgetId: "x_consensus_test", backend: "x", params: {} },
+      def: cardDef, backend: { id: "x", url: "http://127.0.0.1:6950" }, scroller: cardStage,
+      groupOf: function () { return null; }, groupsOf: function () { return []; },
+      overrides: function () { return { basis: "nongaap" }; },
+      setGroup: function () {}, broadcast: function () { return false; }, siblings: function () { return []; },
+      alternatives: function () { return []; }, hasFreeOnTab: function () { return false; },
+      onChange: function () {}, onRemove: function () {}, relayout: function () {}
+    });
+    cardStage.appendChild(cCard.node);
+    try {
+      cCard.refresh(true);
+      await new Promise(function (r) { setTimeout(r, 40); });
+      var onBtns = [].map.call(cCard.node.querySelectorAll(".w-strip button.on"), function (b) { return b.textContent; });
+      ok(onBtns.indexOf("GAAP") >= 0 && onBtns.indexOf("Non-GAAP") < 0, "controls-driven basis strip highlights server-rendered GAAP on fallback, not stale override");
+      failNext = true;
+      cCard.refresh(true);
+      await new Promise(function (r) { setTimeout(r, 40); });
+      var allBtns = [].map.call(cCard.node.querySelectorAll(".w-strip button"), function (b) { return b.textContent; });
+      ok(allBtns.indexOf("GAAP") < 0 && allBtns.indexOf("Non-GAAP") < 0, "failed fetch clears stale controls-driven strip pills");
+    } finally {
+      cCard.destroy(); cardStage.remove(); window.fetch = origFetch;
+    }
   })();
 
   console.log("frontend checks: " + n + " passed");

@@ -602,16 +602,31 @@ check(c._yahoo_period_label("0q", "2026-09-30") == "Q Sep 2026 (0q)" and c._yaho
       and c._yahoo_period_label("0q", None, stale=True) == "Current quarter (stale)", "Yahoo period labels: month it ends, else words")
 
 
-def y_eps(period, mean, n, end, meth, ya=None, ccy="USD", dflt="gaap", lrq="2026-09-30"):
-    return {"period": period, "mean": mean, "low": None, "high": None, "number_of_analysts": n, "year_ago_eps": ya, "growth": None, "currency": ccy,
-            "end_date": end, "default_methodology": dflt, "methodology": meth, "last_reported_quarter": lrq}
+def y_eps(period, mean, n, end, meth, ya=None, ccy="USD", dflt="gaap", lrq="2026-09-30", gaap=False, nongaap=False):
+    """A Yahoo estimate row; gaap / nongaap: that basis's own figures (run_backend per-basis fields), as
+    (mean, n, trend_current, trend_7d, trend_30d, trend_90d, up_30d, down_30d), None for an empty period, False (default) for none."""
+    row = {"period": period, "mean": mean, "low": None, "high": None, "number_of_analysts": n, "year_ago_eps": ya, "growth": None, "currency": ccy,
+           "end_date": end, "default_methodology": dflt, "methodology": meth, "last_reported_quarter": lrq}
+    for b, v in (("gaap", gaap), ("nongaap", nongaap)):
+        if v is False:
+            continue
+        v = v or (None,) * 8
+        row.update({f"{b}_mean": v[0], f"{b}_low": None, f"{b}_high": None, f"{b}_n": v[1], f"{b}_growth": None, f"{b}_trend_current": v[2],
+                    f"{b}_trend_7d": v[3], f"{b}_trend_30d": v[4], f"{b}_trend_90d": v[5], f"{b}_up_7d": None, f"{b}_down_7d": None,
+                    f"{b}_up_30d": v[6], f"{b}_down_30d": v[7]})
+    return row
 
 
 TT_HIST = [{"date": "2026-11-05", "eps_actual": 1.05, "eps_estimated": 0.97}, {"date": "2026-08-07", "eps_actual": 0.73, "eps_estimated": 0.70},
            {"date": "2026-05-15", "eps_actual": 0.66, "eps_estimated": 0.60}, {"date": "2026-02-06", "eps_actual": 0.75, "eps_estimated": 0.71},
            {"date": "2025-11-06", "eps_actual": 0.58, "eps_estimated": 0.55}]
-TT_EPS = [y_eps("0q", 0.97026, 20, "2026-09-30", "nongaap", ya=0.58), y_eps("+1q", 2.31101, 9, "2027-03-31", "gaap"),
-          y_eps("0y", 2.60645, 22, "2027-03-31", "gaap"), y_eps("+1y", 6.48918, 21, "2028-03-31", "gaap")]
+TT_EPS = [y_eps("0q", 0.97026, 20, "2026-09-30", "nongaap", ya=0.58, nongaap=(0.97026, 20, 0.97026, 0.97026, 0.95, 0.90, 0, 0)),
+          y_eps("+1q", 2.31101, 9, "2027-03-31", "gaap", gaap=(2.31101, 9, 0.5754, 0.57, 0.56, 0.55, None, None),
+                nongaap=(5.04236, 21, 1.28578, 1.33857, 1.64624, 1.62603, 2, 1)),
+          y_eps("0y", 2.60645, 22, "2027-03-31", "gaap", gaap=(2.60645, 22, 2.60645, 2.60645, 2.50, 2.40, 3, 0),
+                nongaap=(7.81652, 25, 7.81652, 7.81652, 6.9964, 7.00, 1, 0)),
+          y_eps("+1y", 6.48918, 21, "2028-03-31", "gaap", gaap=(6.48918, 21, 6.48918, 6.48918, 6.40, 6.20, 2, 1),
+                nongaap=(10.47517, 26, 10.47517, 10.47517, 10.33842, 10.00, 0, 0))]
 TT_REV = [{"period": p, "mean": m, "low": None, "high": None, "number_of_analysts": n, "growth": None, "currency": "USD"}
           for p, m, n in (("0q", 1.70e9, 20), ("+1q", 1.95e9, 18), ("0y", 6.40e9, 22), ("+1y", 8.90e9, 21))]
 TT_TREND = [{"period": "0q", "current": 0.97026, "days_ago_7": 0.97026, "days_ago_30": 0.95, "days_ago_90": 0.90},
@@ -637,61 +652,75 @@ try:
     # stale 0q: its quarter (ends 2026-09-30) is Yahoo's latest reported quarter, reported 2026-11-05
     st = c._yahoo_q0_stale(TT_RAW, today=dt.date(2026, 12, 1))
     check(st is not None and st["end_date"] == "2026-09-30" and st["reported_on"] == "2026-11-05", f"TTWO 0q stale, reported 2026-11-05 ({st})")
+    # GAAP (Yahoo's headline basis for TTWO): every row GAAP, the reported 0q left out and said once
     out = c.consensus(symbol="TTWO")
     rows = out["results"]
-    by = {r["period"]: r for r in rows}
-    check([r["period"] for r in rows] == ["Q Sep 2026 (0q · stale)", "Q Mar 2027 (+1q)", "FY Mar 2027 (0y)", "FY Mar 2028 (+1y)"],
-          f"periods named by the month they end, 0q flagged stale ({[r['period'] for r in rows]})")
-    q0, q1, y0, y1 = rows
-    check((q0["basis"], q1["basis"], y0["basis"], y1["basis"]) == ("Non-GAAP", "GAAP", "GAAP", "GAAP") and q1["end_date"] == "2027-03-31",
-          "basis per row: 0q Non-GAAP (Yahoo's fallback), the rest GAAP; period end on each row")
-    check(q0["note"] == "Stale (reported 2026-11-05); Non-GAAP (other rows GAAP)", f"0q note: stale and the odd basis ({q0['note']})")
-    check(out["convention"] == "EPS per share (Yahoo mixed GAAP/Non-GAAP) and revenue in USD" and "stale" in out and "2026-11-05" in out["stale"],
-          f"convention says the mix; envelope says stale ({out.get('convention')})")
-    check(any(n.startswith("Yahoo mixes EPS bases: Q Sep 2026 (0q · stale) is Non-GAAP, the other periods GAAP") for n in out["notes"]), "mixed-basis card note")
-    # +1q EPS trend 0.5754 vs consensus 2.31101: |diff| 1.73561 > max(0.10, 15% of 2.31101 = 0.3467) -> changes blank
-    check((q1["eps_chg_7d"], q1["eps_chg_30d"], q1["eps_chg_90d"]) == (None, None, None) and q1["note"].startswith("Trend mismatch"),
-          "EPS trend of another series: 7/30/90-day changes blank, row says so")
-    check(abs(y0["eps_chg_30d"] - (2.60645 / 2.50 - 1)) < 1e-12 and abs(q0["eps_chg_90d"] - (0.97026 / 0.90 - 1)) < 1e-12, "matching trends keep their changes")
-    check(any("EPS 7/30/90-day changes left blank for Q Mar 2027 (+1q)" in n for n in out["notes"]), "trend mismatch explained in the footer")
-    # revisions: genuine 0 stays 0; null / N/A / '' / -- / NaN / -1 are unknown
-    check((q0["up_7d"], q0["down_7d"], q0["up_30d"], q0["down_30d"]) == (None, None, 0, 0) and (q1["up_7d"], q1["down_7d"], q1["up_30d"], q1["down_30d"]) == (None,) * 4
-          and (y0["up_30d"], y0["down_30d"], y1["up_30d"], y1["down_30d"]) == (3, 0, 2, 1) and isinstance(q0["down_30d"], int), "Yahoo revisions: 0 vs unknown")
-    # Nasdaq cross-check (U.S. listing, Yahoo periods dated). Hand-computed: Q Mar 2027 |2.31101-1.14|/2.31101 = 50.67%,
-    # FY Mar 2027 |2.60645-5.19|/5.19 = 49.78%, FY Mar 2028 |6.48918-8.51|/8.51 = 23.75%: all over 20% and 0.05
+    check([r["period"] for r in rows] == ["Q Mar 2027 (+1q)", "FY Mar 2027 (0y)", "FY Mar 2028 (+1y)"],
+          f"periods named by the month they end; the reported 0q left out ({[r['period'] for r in rows]})")
+    q1, y0, y1 = rows
+    check([r["basis"] for r in rows] == ["GAAP"] * 3 and [r["eps"] for r in rows] == [2.31101, 2.60645, 6.48918] and q1["end_date"] == "2027-03-31",
+          "one basis on every row (GAAP), never Yahoo's per-row fallback mix")
+    check(out["controls"] == {"basis": "gaap"} and out["convention"] == "EPS per share (GAAP) and revenue in USD"
+          and out.get("stale") == "Q Sep 2026 left out: already reported on 2026-11-05; Yahoo has not rolled to the next quarter yet.",
+          f"the answer names its basis, convention and flags the left-out stale 0q in the footer ({out.get('stale')})")
+    # +1q GAAP trend 0.5754 vs consensus 2.31101: |diff| 1.73561 > max(0.10, 15% of 2.31101 = 0.3467) -> changes blank
+    check((q1["eps_chg_7d"], q1["eps_chg_30d"], q1["eps_chg_90d"]) == (None, None, None) and q1["note"] == "Trend unreliable",
+          f"EPS trend of another series: 7/30/90-day changes blank, a two-word flag ({q1['note']})")
+    check(abs(y0["eps_chg_30d"] - (2.60645 / 2.50 - 1)) < 1e-12 and abs(y1["eps_chg_90d"] - (6.48918 / 6.20 - 1)) < 1e-12, "matching trends keep their changes")
+    check((y0["up_30d"], y0["down_30d"], y1["up_30d"], y1["down_30d"]) == (3, 0, 2, 1) and (q1["up_30d"], q1["down_30d"]) == (None, None),
+          "revisions from the same basis as the consensus")
+    # Zacks adjusted EPS is never set against GAAP figures: no row notes on the GAAP view, only the period lag (any basis)
     check(nq_asked == ["TTWO"], "Nasdaq asked once for the U.S. listing")
-    check(q1["note"] == "Trend mismatch; vs Nasdaq 1.14 (6 est.)" and y0["note"] == "vs Nasdaq 5.19 (10 est.)" and y1["note"] == "vs Nasdaq 8.51 (19 est.)",
-          f"Yahoo rows name Nasdaq's figure ({q1['note']} | {y0['note']} | {y1['note']})")
-    div = next((n for n in out["notes"] if n.startswith("Yahoo and Nasdaq / Zacks EPS consensus differ")), "")
-    check("Q Mar 2027, FY Mar 2027, FY Mar 2028" in div and "GAAP" in div and "FY Mar 2027: Yahoo 22 vs Nasdaq 10 est." in div
-          and "Q Mar 2027: Yahoo" not in div, f"one footer note: periods, basis, sample gap (22 >= 2 x 10; 9 vs 6 is not) ({div})")
-    check("Period lag vs Nasdaq: Yahoo 0q is Q Sep 2026 and skips Q Dec 2026 (Nasdaq's active quarter)." in out["notes"], "skipped December quarter flagged")
+    check(y0["note"] is None and y1["note"] is None, "GAAP view: no Zacks comparison (different basis by design)")
+    check(out["notes"] == ["Yahoo skips Q Dec 2026, Nasdaq's current quarter."], f"one plain note alongside the stale warning ({out['notes']})")
     check([s["name"] for s in out["sources"]] == ["Yahoo Finance", "Nasdaq"], "Nasdaq named as a source of the comparison")
+
+    # Non-GAAP: Yahoo's Non-GAAP module (5.04 / 7.82 / 10.48) against Zacks adjusted (1.14 / 5.19 / 8.51). Hand-computed:
+    # Q Mar 2027 |5.04236-1.14|/5.04236 = 77.4%, FY Mar 2027 |7.81652-5.19|/7.81652 = 33.6% (flagged); FY Mar 2028
+    # |10.47517-8.51|/10.47517 = 18.76% (not)
+    out = c.consensus(symbol="TTWO", basis="nongaap")
+    q1, y0, y1 = out["results"]
+    check([r["eps"] for r in out["results"]] == [5.04236, 7.81652, 10.47517] and {r["basis"] for r in out["results"]} == {"Non-GAAP"}
+          and out["controls"] == {"basis": "nongaap"} and out["convention"] == "EPS per share (Non-GAAP) and revenue in USD", "Non-GAAP view")
+    check(q1["note"] == "Trend unreliable; Zacks 1.14 (6 est.)" and y0["note"] == "Zacks 5.19 (10 est.)" and y1["note"] is None,
+          f"Non-GAAP rows name Zacks' figure when over 20% apart ({q1['note']} | {y0['note']} | {y1['note']})")
+    check(abs(y0["eps_chg_30d"] - (7.81652 / 6.9964 - 1)) < 1e-12 and (y0["up_30d"], y1["down_30d"]) == (1, 0), "Non-GAAP trend and revisions")
+    # a period with no estimate on the basis asked: blank, a short flag (0q not yet reported: 2026-10-15, latest report August)
+    early = dict(TT_RAW, hist=TT_HIST[1:], eps=[dict(TT_EPS[0], last_reported_quarter="2026-06-30")] + TT_EPS[1:])
+    c._est_raw = lambda sym: early
+    c._today = lambda: dt.date(2026, 10, 15)
+    r0 = c.consensus(symbol="TTWO")["results"][0]
+    check(r0["period"] == "Q Sep 2026 (0q)" and r0["eps"] is None and r0["basis"] is None and r0["note"] == "No GAAP estimate (Non-GAAP only)",
+          f"0q has only a Non-GAAP estimate: blank on the GAAP view ({r0['note']})")
+    c._est_raw = lambda sym: TT_RAW
+    c._today = lambda: dt.date(2026, 12, 1)
     strict_was = os.environ.get("TERMINAL_STRICT_CONTRACT")
     os.environ["TERMINAL_STRICT_CONTRACT"] = "1"
     try:
         c._cache.clear()
         env = c.dispatch("consensus", {"symbol": "TTWO"})
         check(env["status"] == "stale" and any("already reported on 2026-11-05" in n for n in env["notes"]) and env["currency"] == "USD",
-              f"strict envelope: status stale with the reason ({env.get('status')})")
+              f"strict envelope: status stale with the left-out quarter flagged ({env.get('status')})")
+        env = c.dispatch("consensus", {"symbol": "TTWO", "basis": "nongaap"})
+        check(env["status"] == "stale" and env["controls"] == {"basis": "nongaap"}, "basis passed through dispatch")
 
         # Nasdaq side: Yahoo not loaded -> no Yahoo request, no comparison
         c._cache.clear()
         c._est_raw = lambda sym: (_ for _ in ()).throw(AssertionError("Yahoo asked for a Nasdaq consensus"))
         out = c.consensus(symbol="TTWO", source="nasdaq")
         nrows = {r["period"]: r for r in out["results"]}
-        check(nrows["Q Mar 2027"]["note"] is None and len(out["notes"]) == 1 and "Zacks" in out["notes"][0] and nrows["Q Mar 2027"]["basis"] == "Zacks adj."
+        check(nrows["Q Mar 2027"]["note"] is None and "notes" not in out and "Zacks adjusted" in out["convention"] and nrows["Q Mar 2027"]["basis"] == "Zacks adj."
               and nrows["FY Mar 2029"]["note"] == "Thin (1 analyst)" and nrows["FY Mar 2029"]["up_30d"] is None and nrows["FY Mar 2029"]["down_30d"] is None
               and nrows["Q Mar 2027"]["up_30d"] == 0, "Nasdaq without Yahoo loaded: its own figures, thin flagged, N/A and null unknown, 0 kept")
         # Yahoo's estimates already loaded (fresh): set against them
         c._cache[("est_raw", "TTWO")] = (time.monotonic(), TT_RAW)
         out = c.consensus(symbol="TTWO", source="nasdaq")
         nrows = {r["period"]: r for r in out["results"]}
-        check(nrows["Q Mar 2027"]["note"] == "vs Yahoo 2.31 (GAAP, 9 est.)" and nrows["FY Mar 2027"]["note"] == "vs Yahoo 2.61 (GAAP, 22 est.)"
-              and nrows["Q Dec 2026"]["note"] == "Not in Yahoo (skipped quarter)" and nrows["Q Jun 2027"]["note"] is None,
-              f"Nasdaq rows name Yahoo's figure ({nrows['Q Mar 2027']['note']})")
-        check(any("differ by more than 20%" in n for n in out["notes"]) and out["sources"][0]["name"] == "Nasdaq" and out["sources"][1]["name"] == "Yahoo Finance",
-              "Nasdaq footer and sources say so")
+        check(nrows["Q Mar 2027"]["note"] == "Yahoo Non-GAAP 5.04 (21 est.)" and nrows["FY Mar 2027"]["note"] == "Yahoo Non-GAAP 7.82 (25 est.)"
+              and nrows["FY Mar 2028"]["note"] is None and nrows["Q Dec 2026"]["note"] == "Not in Yahoo" and nrows["Q Jun 2027"]["note"] is None,
+              f"Nasdaq rows name Yahoo's Non-GAAP figure, like with like ({nrows['Q Mar 2027']['note']})")
+        check(out["notes"] == ["Yahoo skips Q Dec 2026, Nasdaq's current quarter."] and out["sources"][0]["name"] == "Nasdaq"
+              and out["sources"][1]["name"] == "Yahoo Finance", f"Nasdaq footer and sources say so ({out['notes']})")
         env = c.dispatch("consensus", {"symbol": "TTWO", "source": "nasdaq"})
         check(env["currency"] == "USD" and env["status"] == "ok", "the Nasdaq cross-check passes the contract envelope (strict)")
         c._cache[("est_raw", "TTWO")] = (time.monotonic() - 601, TT_RAW)
@@ -719,10 +748,33 @@ try:
         c._cache.clear()
         env = c.dispatch("consensus", {"symbol": "AAPL"})
         er = env["results"]
-        check(env["status"] == "ok" and er[0]["period"] == "Q Dec 2026 (0q)" and env["convention"] == "EPS per share (Yahoo GAAP) and revenue in USD"
+        check(env["status"] == "ok" and er[0]["period"] == "Q Dec 2026 (0q)" and env["convention"] == "EPS per share (GAAP) and revenue in USD"
               and [s["name"] for s in env["sources"]] == ["Yahoo Finance"] and not any("Nasdaq" in n for n in env.get("notes") or []),
               f"AAPL agrees with Nasdaq: no flag, no Nasdaq source ({env.get('notes')})")
         check([r["note"] for r in er] == [None, None, "Thin (1 analyst)", "Thin (2 analysts)"], f"thin coverage: 1 and 2 flagged, 3 and 10 not ({[r['note'] for r in er]})")
+        # a basis picked on another ticker (strip remembered per card) never blanks a ticker without it: the one it has,
+        # labelled, with one note (AAPL rows carry only GAAP)
+        c._cache.clear()
+        env = c.dispatch("consensus", {"symbol": "AAPL", "basis": "nongaap"})
+        check(env["controls"] == {"basis": "gaap"} and env["results"][0]["eps"] == 2.91 and {r["basis"] for r in env["results"]} == {"GAAP"}
+              and "No Non-GAAP estimates on Yahoo for AAPL: showing GAAP." in env["notes"], f"asked basis missing: falls back, said once ({env.get('notes')})")
+        # review: a reported 0q left out never decides the basis (0q Non-GAAP only, the rest GAAP only, default Non-GAAP)
+        mix = [y_eps("0q", 1.0, 5, "2026-09-30", "nongaap", dflt="nongaap", nongaap=(1.0, 5, 1.0, 1.0, 1.0, 1.0, 0, 0)),
+               y_eps("0y", 4.0, 9, "2027-03-31", "gaap", dflt="nongaap", gaap=(4.0, 9, 4.0, 4.0, 4.0, 4.0, 0, 0))]
+        c._today = lambda: dt.date(2026, 12, 1)
+        c._est_raw = lambda sym: dict(TT_RAW, eps=mix, rev=[], trend=[], revs=[])
+        c._cache.clear()
+        env = c.dispatch("consensus", {"symbol": "ZZZ"})
+        check(env["controls"] == {"basis": "gaap"} and [r["eps"] for r in env["results"]] == [4.0], f"basis chosen on the shown periods ({env.get('controls')})")
+        # review: a reported 0q that is Yahoo's only period is kept but flagged stale, never shown as a current forecast
+        c._est_raw = lambda sym: dict(TT_RAW, eps=mix[:1], rev=[], trend=[], revs=[])
+        c._cache.clear()
+        env = c.dispatch("consensus", {"symbol": "ZZZ"})
+        r0 = env["results"][0]
+        check(env["status"] == "stale" and r0["period"] == "Q Sep 2026 (0q · stale)" and r0["note"] == "Already reported"
+              and "already reported on 2026-11-05" in env["stale"], f"only period, reported: stale ({env.get('status')}, {r0['note']})")
+        c._today = lambda: dt.date(2027, 1, 15)
+        c._est_raw = lambda sym: ap_raw
 
         # ASML: a U.S. listing whose Yahoo figures are in EUR; Nasdaq's are USD -> no numeric comparison, a calm note
         as_eps = [y_eps("0q", 6.20, 12, "2026-12-31", "gaap", ccy="EUR"), y_eps("0y", 24.10, 20, "2026-12-31", "gaap", ccy="EUR")]
@@ -732,7 +784,7 @@ try:
         c._cache.clear()
         env = c.dispatch("consensus", {"symbol": "ASML"})
         check(env["currency"] == "EUR" and all(r["note"] is None for r in env["results"])
-              and env["notes"] == ["EPS not compared with Nasdaq / Zacks: Yahoo's figures are in EUR, Nasdaq's in USD."],
+              and env["notes"] == ["Not compared with Zacks: Yahoo in EUR, Nasdaq in USD."],
               f"ASML: EUR vs USD, no divergence flagged, one currency note ({env.get('notes')})")
         # a listing outside the U.S.: Nasdaq never asked
         nq_asked.clear()
@@ -749,11 +801,17 @@ try:
     # Yahoo rolled behind Nasdaq but has its quarter: "rolled to"
     chk = c._cross_check_consensus([y_eps("0q", 1.0, 5, "2026-09-30", "gaap"), y_eps("+1q", 1.1, 5, "2026-12-31", "gaap")],
                                    [{"period": "Q Dec 2026", "eps": 1.1, "eps_n": 5}], "USD")
-    check(chk["notes"] == ["Period lag vs Nasdaq: Yahoo 0q is Q Sep 2026 while Nasdaq has rolled to Q Dec 2026."] and chk["yahoo"] == {} and chk["nasdaq"] == {},
+    check(chk["notes"] == ["Yahoo's current quarter is Q Sep 2026; Nasdaq has rolled to Q Dec 2026."] and chk["yahoo"] == {} and chk["nasdaq"] == {},
           "lag noted, matching quarter not flagged")
     # a gap under 0.05 is never flagged, however large in percent (0.02 vs 0.05)
-    chk = c._cross_check_consensus([y_eps("0q", 0.02, 5, "2026-12-31", "gaap")], [{"period": "Q Dec 2026", "eps": 0.05, "eps_n": 5}], "USD")
+    chk = c._cross_check_consensus([y_eps("0q", 0.02, 5, "2026-12-31", "nongaap")], [{"period": "Q Dec 2026", "eps": 0.05, "eps_n": 5}], "USD")
     check(chk == {"yahoo": {}, "nasdaq": {}, "notes": []}, "tiny absolute gap: no flag")
+    # a GAAP figure is never set against Zacks adjusted EPS, however far apart (1.00 vs 3.00)
+    chk = c._cross_check_consensus([y_eps("0q", 1.0, 5, "2026-12-31", "gaap")], [{"period": "Q Dec 2026", "eps": 3.0, "eps_n": 5}], "USD")
+    check(chk == {"yahoo": {}, "nasdaq": {}, "notes": []}, "GAAP vs adjusted: not compared")
+    chk = c._cross_check_consensus([y_eps("0q", 1.0, 5, "2026-12-31", "nongaap")], [{"period": "Q Dec 2026", "eps": 3.0, "eps_n": 7}], "USD")
+    check(chk["yahoo"] == {"0q": ["Zacks 3.00 (7 est.)"]} and chk["nasdaq"] == {0: ["Yahoo Non-GAAP 1.00 (5 est.)"]} and chk["notes"] == [],
+          "Non-GAAP vs adjusted 1.00 vs 3.00 (66.7%): both rows say so, no card note")
 
     # ---- the scorecard: Yahoo's next quarter skips the one reported next (+1q ends 2027-03-31, report 2027-02-09)
     install(TT_RAW, [("2026-11-04", 150.0), ("2026-11-05", 150.0), ("2026-11-06", 160.0), ("2026-11-30", 170.0)], None, release=None)
@@ -856,6 +914,18 @@ check([r["methodology"] for r in rows] == ["nongaap", "gaap", "gaap", "gaap"] an
 check({r["last_reported_quarter"] for r in rows} == {"2026-09-30"}, "latest reported quarter from earningsHistory ({raw}, {fmt}, epoch, ISO; no actual skipped)")
 check(set(rows[0]) >= {"symbol", "period", "mean", "low", "high", "number_of_analysts", "year_ago_eps", "growth", "currency",
                        "end_date", "default_methodology", "methodology", "last_reported_quarter"} and r1["symbol"] == "TTWO", "standard fields plus the four new ones")
+check((rows[1]["gaap_mean"], rows[1]["nongaap_mean"], rows[0]["gaap_mean"], rows[0]["nongaap_mean"]) == (2.31101, 1.20, None, 0.97026)
+      and rows[3]["nongaap_mean"] == 8.20 and set(rb.BASIS_ESTIMATE_FIELDS) <= {k[5:] for k in rows[0] if k.startswith("gaap_")},
+      "each basis on its own: gaap_* and nongaap_* from Yahoo's per-basis modules")
+per = rb.yahoo_basis_estimates({"trend": [{"period": "+1q", "earningsEstimate": {"avg": _yv(5.04236), "numberOfAnalysts": _yv(21)},
+                                           "epsTrend": {"current": _yv(1.28578), "30daysAgo": _yv(1.64624), "90daysAgo": _yv(1.62603)},
+                                           "epsRevisions": {"upLast7days": _yv(2), "upLast30days": _yv(2), "downLast30days": _yv(1),
+                                                            "downLast7Days": _yv(0), "downLast90days": {}}},
+                                          {"period": "0y", "epsRevisions": {"upLast30days": _yv(-1)}}, "junk"]})
+check(per["+1q"]["mean"] == 5.04236 and per["+1q"]["n"] == 21 and per["+1q"]["trend_30d"] == 1.64624 and per["+1q"]["trend_7d"] is None
+      and (per["+1q"]["up_7d"], per["+1q"]["down_7d"], per["+1q"]["up_30d"], per["+1q"]["down_30d"]) == (2, 0, 2, 1)
+      and per["0y"]["up_30d"] is None and per["0y"]["mean"] is None and rb.yahoo_basis_estimates(None) == {},
+      "per-basis module: Yahoo's mixed-case revision keys, 0 kept, negative unknown")
 TOY_QS = {"quoteSummary": {"result": [{
     "earningsTrend": {"defaultMethodology": "normalized", "trend": [_ti("0q", "2026-12-31", 79.66, 2, ccy="JPY"), _ti("+1q", "2027-03-31", 70.1, 2, ccy="JPY"),
                                                                     _ti("0y", "2027-03-31", 300.5, 18, ccy="JPY"), _ti("+1y", "2028-03-31", "bad", 17, ccy="JPY")]},
@@ -869,7 +939,8 @@ check([r["methodology"] for r in rows] == ["gaap", "gaap", "gaap", None] and {r[
 check(rb.extract_yahoo_earnings_estimates("X", {"quoteSummary": {"result": [{"earningsTrend": {"trend": [_ti("0q", "2026-13-45", 1.0)]}}]}})[0]["end_date"] is None
       and rb.extract_yahoo_earnings_estimates("X", {}) == [] and rb.extract_yahoo_earnings_estimates("X", None) == [], "bad end date blank; empty answers: no rows")
 no_cmp = rb.extract_yahoo_earnings_estimates("X", {"quoteSummary": {"result": [{"earningsTrend": {"defaultMethodology": "gaap", "trend": [_ti("0q", "2026-12-31", 1.25, 4)]}}]}})
-check(no_cmp[0]["methodology"] == "gaap", "when Gaap/NonGaap modules are omitted, methodology falls back to defaultMethodology")
+check(no_cmp[0]["methodology"] == "gaap" and not any(k.startswith(("gaap_", "nongaap_")) for k in no_cmp[0]),
+      "when Gaap/NonGaap modules are omitted, methodology falls back to defaultMethodology and no per-basis fields are made up")
 
 # the installed patch: one quoteSummary request with the four modules; extract_data is the same coroutine; the original
 # fetcher answers for a symbol whose quoteSummary is empty

@@ -272,6 +272,17 @@ try:
             t1: [{"form": "10-K/A", "value": 5e9, "period_ending": "2025-12-31", "reported_date": "2026-03-01", "cik": 37996}]}
     fresh()
     check_as_of("debt_maturity_wall", C.dispatch("debt_maturity_wall", {"company": "F"}), "2025-12-31", "F: 10-K for FY ended 2025-12-31 (calendar year)")
+    # a company that stopped tagging its schedule (TTWO: last FY ended 2018-03-31, latest 10-K FY ended 2026-03-31): no wall
+    WALL = {t0: [{"form": "10-K", "value": 1e9, "period_ending": "2018-03-31", "reported_date": "2018-05-18", "cik": 946581}],
+            bonds.LATEST_10K_TAG: [{"form": "10-K", "value": 9e9, "period_ending": "2025-03-31", "reported_date": "2026-05-22", "cik": 946581}]}
+    fresh()
+    try:
+        C.dispatch("debt_maturity_wall", {"company": "TTWO"})
+        err = None
+    except C.CompositeError as e:
+        err = e
+    check(err is not None and C.kind_of(err) == "not_covered" and "2018-03-31" in str(err) and "2026-05-22" in str(err),
+          f"TTWO: a 2018 schedule is never drawn as the years ahead ({err})")
 finally:
     C.api = saved_api
 

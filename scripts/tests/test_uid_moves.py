@@ -23,7 +23,11 @@ revs = list(mv.MOVED_UIDS)
 check(revs and mv.layout_rev() == revs[-1], "layoutRev is the last release key")
 check(all(isinstance(r, str) and r.replace(".", "").isdigit() for r in revs), "release keys are dotted numbers")
 check([tuple(int(x) for x in r.split(".")) for r in revs] == sorted(tuple(int(x) for x in r.split(".")) for r in revs), "release keys in release order")
-check(BASE.get("rev") in mv.MOVED_UIDS, f"the baseline's release {BASE.get('rev')!r} has a MOVED_UIDS entry")
+base_rev = BASE.get("rev")
+valid_base = isinstance(base_rev, str) and bool(base_rev) and all(p.isdigit() for p in base_rev.split("."))
+check(valid_base, f"baseline rev {base_rev!r} is a dotted number")
+check(valid_base and tuple(int(x) for x in base_rev.split(".")) >= tuple(int(x) for x in revs[-1].split(".")),
+      f"baseline rev {base_rev!r} is at or after the latest MOVED_UIDS release {revs[-1]!r}")
 check(BASE["dashboards"] and all(d.startswith("d:") for d in BASE["dashboards"]), "baseline lists built-in dashboards only")
 check(all(isinstance(s, str) and len(s) == 10 for d in BASE["dashboards"].values() for s in d.values()), "baseline signatures are 10 hex characters")
 for rev, m in mv.MOVED_UIDS.items():

@@ -339,7 +339,7 @@
   /** " (%)" / " (bp)" for a header, unless the name already says it. */
   function unitTag(name, key) { return key && String(name).indexOf(key) < 0 ? " (" + key + ")" : ""; }
 
-  var HEADER_KEYS = ["period_ending", "date", "fiscal_period", "symbol", "name", "country", "title"];
+  var HEADER_KEYS = ["period_ending", "date", "fiscal_period", "period", "quarter", "maturity", "tenor", "symbol", "name", "country", "title"];
 
   /** Tiny inline line chart for a table cell. Direction is also in the adjacent return columns, so colour is not the only cue. */
   function sparkline(vals, bp, pctOnly) {
@@ -427,8 +427,8 @@
       });
       return kept.length >= 3 ? kept : visCols;
     }
-    // only a record (one to three rows) opens flipped; a schedule of 4+ rows reads down, as sent
-    state.transposed = canTranspose && !hasMarks && baseRows.length <= 3 && visCols.length >= 6;
+    // only a single-row record opens flipped; a multi-row schedule (even 2-3 periods) reads down, as sent (manual flip stays in "⋯")
+    state.transposed = canTranspose && !hasMarks && baseRows.length === 1 && visCols.length >= 6;
     if (opts.dense) wrap.classList.add("dense");
 
     function upcomingOnly(sc) {
@@ -508,14 +508,16 @@
         src.forEach(function (r, j) {
           cols.push({ field: "c" + j, name: hk ? T.fmtDate(r[hk]) : (src.length > 1 ? "#" + (j + 1) : "Value"), type: "mixed", def: {}, perRow: true });
         });
-        var out = [];
+        var out = [], numRows = 0, txtRows = 0;
         visCols.forEach(function (c) {
           if (c.field === hk) return;
           var row = { __f: c.name, __col: c };
           var any = false;
           src.forEach(function (r, j) { row["c" + j] = r[c.field]; if (r[c.field] != null && r[c.field] !== "") any = true; });
-          if (any) out.push(row);
+          if (any) { out.push(row); if (c.type === "number") numRows++; else txtRows++; }
         });
+        var numHead = numRows >= txtRows;
+        cols.forEach(function (c) { if (c.perRow) c.numHead = numHead; });
         var outTotal = out.length, q = state.filter.trim().toLowerCase();
         if (q) {
           var terms = q.split(/\s+/);
@@ -565,7 +567,7 @@
       var type = c.perRow ? (colMeta.type === "number" || typeof v === "number" ? "number" : colMeta.type) : c.type;
       var td = document.createElement("td");
       var cls = c.pin ? "pin" : "";
-      if (v == null || v === "") { td.className = cls + " null"; td.textContent = c.field === "__f" ? "" : "–"; return td; }
+      if (v == null || v === "") { td.className = cls + (type === "number" ? " n" : "") + " null"; td.textContent = c.field === "__f" ? "" : "–"; return td; }
       if (def.renderFn === "sparkline" && Array.isArray(v)) { td.className = cls + " spark"; td.appendChild(sparkline(v, row._fmt && row._fmt.spark && row._fmt.spark.bp, row._fmt && row._fmt.spark && row._fmt.spark.pct)); return td; }
       if (def.renderFn === "range" && typeof v === "number") {
         td.className = cls + " rng";
@@ -668,7 +670,7 @@
       thead.textContent = ""; tbody.textContent = ""; rendered = 0;
       var tr = document.createElement("tr");
       view.cols.forEach(function (c) {
-        var th = el("th", { class: (c.pin ? "pin " : "") + (c.type === "number" || c.perRow ? "n" : ""), title: c.tip || c.name }, c.name);
+        var th = el("th", { class: (c.pin ? "pin " : "") + (c.type === "number" || (c.perRow && c.numHead) ? "n" : ""), title: c.tip || c.name }, c.name);
         if (!view.transposed && !opts.noSort) {
           var activeSort = state.sortField === c.field && state.sortDir;
           th.setAttribute("aria-sort", activeSort ? (state.sortDir > 0 ? "ascending" : "descending") : "none");
@@ -692,14 +694,17 @@
       if (opts.onCount) {
         var total = dataCount, shown = view.transposed ? view.rows.length : view.rows.filter(function (r) { return !r._section && !r._pin; }).length;
         var nAll = baseCols.length, asOf = "";
-        // as-of: the latest date in the list's date column (the footer's "updated" is only the fetch time)
-        var dcol = visCols.filter(function (c) { return c.type === "date" && !EXPIRY.test(c.field) && !opts.calendar; })[0];
-        if (dcol && total >= 1) baseRows.forEach(function (r) { var v = String(r[dcol.field] || "").slice(0, 10); if (DATE_RE.test(v) && v > asOf) asOf = v; });
+        // as-of: the latest date in the list's date column (never a future expiry or forecast period end; "updated" is only the fetch time)
+        var today = T.marketDate ? T.marketDate() : new Date().toISOString().slice(0, 10);
+        var dcol = visCols.filter(function (c) { return c.type === "date" && !EXPIRY.test(c.field) && !/(^|_)(end_date|period_end)$/i.test(c.field) && !opts.calendar; })[0];
+        if (dcol && total >= 1) baseRows.forEach(function (r) { var v = String(r[dcol.field] || "").slice(0, 10); if (DATE_RE.test(v) && v <= today && v > asOf) asOf = v; });
         var countText = view.transposed && state.filter.trim()
           ? nf(0, 0, true).format(shown) + " of " + nf(0, 0, true).format(view.totalFields) + " fields"
           : (state.filter ? nf(0, 0, true).format(shown) + " of " : "") + nf(0, 0, true).format(total) + (total === 1 ? " row" : " rows");
+        // text: the full line (details panel); meta: what a footer shows (the count only when part of the rows show)
         opts.onCount((asOf ? "latest " + asOf + " · " : "") + countText + " · " +
-          (visCols.length < nAll ? visCols.length + " of " + nAll + " columns" : visCols.length + " columns"));
+          (visCols.length < nAll ? visCols.length + " of " + nAll + " columns" : visCols.length + " columns"),
+          { countText: countText, partial: !!state.filter.trim() && shown < (view.transposed ? view.totalFields : total), latest: asOf });
       }
     }
 

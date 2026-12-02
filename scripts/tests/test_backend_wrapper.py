@@ -1566,4 +1566,32 @@ def _test_reliability_hardening():
 
 _test_reliability_hardening()
 
+
+# ---- a standard parameter one provider overrides stays offered for every provider (equity/fundamental/cash limit:
+# OpenBB titled it "tmx", so the SEC, Yahoo and Nasdaq cash flow cards had no limit)
+cash_limit = {"name": "limit", "description": "The number of data entries to return.;\n    The number of periods to return. (provider: tmx)",
+              "schema": {"title": "tmx", "anyOf": [{"type": "integer", "minimum": 0}, {"type": "integer"}, {"type": "null"}], "default": 5}}
+own = {"name": "date", "description": "A specific date to get data for. (provider: tmx)", "schema": {"title": "tmx", "type": "string"}}
+two = {"name": "x", "description": "First text (provider: sec);\n    Second text (provider: tmx)", "schema": {"title": "sec,tmx"}}
+check(rb.is_shared_standard_param(cash_limit) and not rb.is_shared_standard_param(own) and not rb.is_shared_standard_param(two)
+      and not rb.is_shared_standard_param({}) and not rb.is_shared_standard_param(None), "standard text before ';\\n' marks a shared parameter")
+try:
+    from openbb_platform_api.utils import openapi as _oa
+except ImportError:
+    _oa = None
+if _oa is not None:
+    _saved_pp = _oa.process_parameter
+    try:
+        applied = []
+        rb.install_shared_param_scope(applied)
+        provs = ["nasdaq", "sec", "tmx", "yfinance"]
+        p_cash = _oa.process_parameter(cash_limit, provs, "sec")
+        p_own = _oa.process_parameter(own, provs, "sec")
+        check(applied and "available_providers" not in p_cash and p_own.get("available_providers") == ["tmx"],
+              f"installed: cash limit for every provider, a TMX-only parameter still TMX-only ({p_own.get('available_providers')})")
+        rb.install_shared_param_scope(applied)
+        check(len(applied) == 1, "installed once")
+    finally:
+        _oa.process_parameter = _saved_pp
+
 done("test_backend_wrapper")

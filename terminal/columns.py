@@ -472,6 +472,8 @@ PRESETS: dict[str, list[str]] = {
     "cftc/ois_curve_history": ["date", "tenor_1m", "tenor_3m", "tenor_6m", "tenor_1y", "tenor_2y", "tenor_3y", "tenor_5y", "tenor_10y", "tenor_30y"],
     "tmx/equity/ownership/insider_transactions": ["transaction_date", "owner_name", "relationship", "transaction_type", "securities_transacted", "price",
                                                   "market_value", "securities_owned", "currency"],
+    # Yahoo's default figures; the per-basis copies (gaap_* / nongaap_*, run_backend) stay behind the column picker
+    "yfinance/estimates/earnings": ["period", "end_date", "mean", "low", "high", "number_of_analysts", "year_ago_eps", "growth", "methodology", "currency"],
     "equity/estimates/price_target": ["published_date", "analyst_firm", "analyst_name", "rating_current", "rating_previous", "action", "price_target",
                                       "price_target_previous", "price_when_posted"],
     "equity/estimates/consensus": ["symbol", "name", "current_price", "target_consensus", "target_median", "target_low", "target_high", "recommendation",

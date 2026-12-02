@@ -158,7 +158,7 @@ def sec_one_down(base, path, fact=None, **kw):
     return [{"period_ending": "2025-09-27", "reported_date": "2025-10-31", "value": 1e9, "form": "10-K", "cik": "1", "fiscal_period": "FY"}]
 
 
-wall_file = C.CACHE_DIR / (C.disk_name("debtwall_", "TSTW") + ".json")
+wall_file = C.CACHE_DIR / (C.disk_name("debtwall2_", "TSTW") + ".json")
 try:
     C.api = sec_down
     try:

@@ -887,6 +887,8 @@ def extract_yahoo_earnings_estimates(symbol: str, payload: dict) -> list[dict]:
         return {str(x.get("period")): _yahoo_raw_value((x.get("earningsEstimate") or {}).get("avg"))
                 for x in part.get("trend") or [] if isinstance(x, dict) and isinstance(x.get("earningsEstimate") or {}, dict)}
     by_basis = {"gaap": means("earningsTrendGaap"), "nongaap": means("earningsTrendNonGaap")}
+    split = {b: yahoo_basis_estimates(res.get(m)) for b, m in (("gaap", "earningsTrendGaap"), ("nongaap", "earningsTrendNonGaap"))
+             if isinstance(res.get(m), dict)}
     hist = res.get("earningsHistory") if isinstance(res.get("earningsHistory"), dict) else {}
     done = [d for h in hist.get("history") or [] if isinstance(h, dict) and _yahoo_raw_value(h.get("epsActual")) is not None
             and (d := _yahoo_ymd(h.get("quarter")))]
@@ -908,7 +910,39 @@ def extract_yahoo_earnings_estimates(symbol: str, payload: dict) -> list[dict]:
                      "number_of_analysts": int(round(n)) if n is not None and n >= 0 else None, "year_ago_eps": _yahoo_raw_value(e.get("yearAgoEps")),
                      "growth": _yahoo_raw_value(e.get("growth")), "currency": row_ccy, "end_date": _yahoo_ymd(x.get("endDate")),
                      "default_methodology": default, "methodology": meth, "last_reported_quarter": last_q})
+        for b, per in split.items():                  # each basis on its own (gaap_mean, nongaap_trend_30d, ...): never mixed
+            got = per.get(period) or {}
+            rows[-1].update({f"{b}_{k}": got.get(k) for k in BASIS_ESTIMATE_FIELDS})
     return rows
+
+
+# What each of Yahoo's per-basis modules (earningsTrendGaap / earningsTrendNonGaap) gives per period, prefixed gaap_ / nongaap_
+BASIS_ESTIMATE_FIELDS = ("mean", "low", "high", "n", "growth", "trend_current", "trend_7d", "trend_30d", "trend_90d",
+                         "up_7d", "down_7d", "up_30d", "down_30d")
+
+
+def yahoo_basis_estimates(module) -> dict:
+    """One per-basis Yahoo module as {period: {field: value}} (BASIS_ESTIMATE_FIELDS). Revision counts are whole numbers
+    (negative or missing: None); Yahoo spells its keys downLast7Days / upLast7days, read without regard to case."""
+    out = {}
+    for x in (module or {}).get("trend") or [] if isinstance(module, dict) else []:
+        if not isinstance(x, dict):
+            continue
+        e, t = x.get("earningsEstimate"), x.get("epsTrend")
+        e, t = e if isinstance(e, dict) else {}, t if isinstance(t, dict) else {}
+        rv = {str(k).lower(): v for k, v in (x.get("epsRevisions") or {}).items()} if isinstance(x.get("epsRevisions"), dict) else {}
+
+        def count(k):
+            v = _yahoo_raw_value(rv.get(k.lower()))
+            return int(round(v)) if v is not None and v >= 0 else None
+        n = _yahoo_raw_value(e.get("numberOfAnalysts"))
+        out[str(x.get("period") or "")] = {
+            "mean": _yahoo_raw_value(e.get("avg")), "low": _yahoo_raw_value(e.get("low")), "high": _yahoo_raw_value(e.get("high")),
+            "n": int(round(n)) if n is not None and n >= 0 else None, "growth": _yahoo_raw_value(e.get("growth")),
+            "trend_current": _yahoo_raw_value(t.get("current")), "trend_7d": _yahoo_raw_value(t.get("7daysAgo")),
+            "trend_30d": _yahoo_raw_value(t.get("30daysAgo")), "trend_90d": _yahoo_raw_value(t.get("90daysAgo")),
+            "up_7d": count("upLast7days"), "down_7d": count("downLast7days"), "up_30d": count("upLast30days"), "down_30d": count("downLast30days")}
+    return out
 
 
 def install_yfinance_estimates_meta(applied: list):
@@ -4984,6 +5018,37 @@ def install_session_leak_fix(applied: list):
     applied.append("provider ClientSessions tracked with WeakSet (no per-request atexit leak)")
 
 
+def is_shared_standard_param(param: dict) -> bool:
+    """A parameter of the route's standard model (every provider has it) that some provider overrides. OpenBB's merged
+    schema then carries only the overriding provider's name as its title, and the widget builder offers the parameter for
+    that provider alone: equity/fundamental/cash `limit` was TMX-only, so the SEC cash flow card could not show 10 years,
+    while income and balance (no override) had it. Such a description starts with the standard text, with no provider
+    mark, before ";\\n". Pure."""
+    head, sep, _ = str((param or {}).get("description") or "").partition(";\n")
+    return bool(sep) and bool(head.strip()) and "(provider:" not in head
+
+
+def install_shared_param_scope(applied: list):
+    """Standard parameters stay offered for every provider of the route (is_shared_standard_param)."""
+    try:
+        from openbb_platform_api.utils import openapi as oa
+    except ImportError:
+        return
+    orig = oa.process_parameter
+    if getattr(orig, "_terminal_shared", False):
+        return
+
+    def process_parameter(param, providers, single_provider=None):
+        p = orig(param, providers, single_provider)
+        if isinstance(p, dict) and p.get("available_providers") and is_shared_standard_param(param):
+            p.pop("available_providers", None)
+        return p
+
+    process_parameter._terminal_shared = True
+    oa.process_parameter = process_parameter
+    applied.append("standard query parameters offered for every provider (cash flow limit on SEC, Yahoo, Nasdaq)")
+
+
 def install_disable_mcp_subprocesses(applied: list):
     """Do not spawn orphaned FastMCP uvicorn subprocesses (e.g. port 7769) on /widgets.json unless opted in."""
     if os.environ.get("OPENBB_ENABLE_MCP", "").strip().lower() in ("1", "true", "yes"):
@@ -6639,6 +6704,7 @@ PATCHES = [
     Patch("blocking_route_offload", "blocking route event-loop offload", install_blocking_route_offload, critical=True, targets=_targets("fastapi", "openbb-platform-api")),
     Patch("session_leak_fix", "WeakSet ClientSession cleanup", install_session_leak_fix, targets=_targets("aiohttp")),
     Patch("disable_mcp_subprocesses", "disable background MCP subprocesses", install_disable_mcp_subprocesses, targets=_targets("openbb-mcp-server")),
+    Patch("shared_param_scope", "standard parameters for every provider", install_shared_param_scope, targets=_targets("openbb-platform-api")),
     Patch("yfinance_crumb_fix", "Yahoo Finance crumb guard and 401 recovery", install_yfinance_crumb_fix, critical=True, targets=_targets("yfinance", "openbb-yfinance")),
     Patch("yfinance_options_fix", "YFinance options chains recovery", install_yfinance_options_fix, targets=_targets("yfinance", "openbb-yfinance")),
     Patch("tmx_gainers_fix", "TMX gainers missing longName fix", install_tmx_gainers_fix, targets=_targets("openbb-tmx")),

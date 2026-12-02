@@ -51,6 +51,16 @@ facts = {bonds.WALL[0][0]: [{"form": "10-K", "value": 10e9, "period_ending": "20
 end, filed, cik, pts = bonds.wall_points(facts)
 check(end == "2025-12-31" and filed == "2026-02-09" and cik == 732717 and pts[0] == ("Year 1", 10e9) and pts[1] == ("Year 2", None) and pts[5][1] == 100e9,
       "maturity wall from the latest 10-K")
+# a schedule older than the latest 10-K is not a maturity wall (TTWO: last tagged in the 10-K filed 2018-05-18, latest 10-K filed
+# 2026-05-22); the same annual report or one a few weeks later (a late tag) is not stale
+check(bonds.wall_is_stale("2018-05-18", "2026-05-22") and not bonds.wall_is_stale("2026-11-03", "2026-11-03")
+      and not bonds.wall_is_stale("2026-02-10", "2026-03-20") and bonds.wall_is_stale("2025-02-11", "2026-02-10")
+      and not bonds.wall_is_stale("bad", "2026-03-31"), "stale schedule: a later annual report (over 300 days), not the same one")
+check(bonds.latest_10k_filed({bonds.LATEST_10K_TAG: [{"form": "10-K", "value": 1, "period_ending": "2025-03-31", "reported_date": "2026-05-22"},
+                                                     {"form": "10-Q", "value": 1, "period_ending": "2026-09-30", "reported_date": "2026-11-05"},
+                                                     {"form": "10-K/A", "value": 1, "period_ending": "2025-03-31", "reported_date": "2026-08-01"},
+                                                     {"form": "10-K", "value": 1, "period_ending": "2024-03-31", "reported_date": "2025-05-20"}]}) == "2026-05-22"
+      and bonds.latest_10k_filed({}) is None, "latest original 10-K filing date (10-Qs and amendments ignored)")
 check(all(k in c.ROUTES for k in ("bond_pricer", "debt_maturity_wall")) and c.static_sources("bond_lookup")[-1]["name"] == "FRED", "routes and sources")
 
 check(bm.isin_us("12345*AB1") is None and bm.isin_us("1234@#AB1") is None, "private-placement CUSIP characters give no ISIN, never an error")

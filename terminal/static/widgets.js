@@ -167,28 +167,126 @@
   };
 
   /** Footer trust signals: warning styling for failed-fetch fallbacks (`stale`, `fallback`, `truncated`), calm muted styling for background SWR (`cached`). */
-  T.renderTrust = function (foot, lj) {
+  /** The footer's notes, gathered: warnings (stale, substitute, truncated, partial) and plain notes. A single item is
+   *  shown as it is; more than one become a single "⚠ 3 notes" / "ⓘ 2 notes" chip whose list opens on click (and shows
+   *  on hover), so a card never carries a row of clipped sentences. */
+  T.trustItems = function (lj) {
     lj = lj && typeof lj === "object" ? lj : {};
-    var trust = typeof lj.stale === "string" ? lj.stale : "";
-    if (trust) foot.appendChild(el("span", { class: "stale-note", title: trust }, "⚠ " + trust));
-    else if (typeof lj.cached === "string" && lj.cached) foot.appendChild(el("span", { class: "cache-note", title: lj.cached }, lj.cached));
-    [["fallback", "↻ "], ["truncated", "✂ "]].forEach(function (k) {
-      if (typeof lj[k[0]] === "string" && lj[k[0]]) foot.appendChild(el("span", { class: "stale-note", title: lj[k[0]] }, k[1] + lj[k[0]]));
-    });
-    if (typeof lj.delayed === "string" && lj.delayed) foot.appendChild(el("span", { class: "delay-note", title: lj.delayed }, "delayed"));
+    var items = [];
+    function str(x) { return typeof x === "string" && x ? x : ""; }
+    if (str(lj.stale)) items.push({ mark: "⚠", text: lj.stale, warn: true });
+    if (str(lj.fallback)) items.push({ mark: "↻", text: lj.fallback, warn: true });
+    if (str(lj.truncated)) items.push({ mark: "✂", text: lj.truncated, warn: true });
     // the envelope's notes and status (core/contract.py), drawn generically: a view that adds a note needs no change here
-    var said = [lj.stale, lj.cached, lj.fallback, lj.truncated, lj.delayed].filter(function (x) { return typeof x === "string" && x; });
-    var extra = (Array.isArray(lj.notes) ? lj.notes : []).filter(function (n) { return typeof n === "string" && n && said.indexOf(n) < 0; });
-    extra.forEach(function (n) { foot.appendChild(el("span", { class: "stale-note", title: n }, "ⓘ " + n)); });
-    if ((lj.status === "partial" || lj.status === "fallback") && !extra.length && !lj.fallback)
-      foot.appendChild(el("span", { class: "stale-note", title: "Part of this answer is missing or came from a substitute source." }, lj.status === "partial" ? "⚠ partial answer" : "↻ substitute source"));
+    var said = [lj.stale, lj.cached, lj.fallback, lj.truncated, lj.delayed].filter(str);
+    var extra = (Array.isArray(lj.notes) ? lj.notes : []).filter(function (n) { return str(n) && said.indexOf(n) < 0; });
+    // a partial or substituted answer explains itself in its notes: those are warnings, not calm notes
+    var degraded = lj.status === "partial" || lj.status === "fallback";
+    extra.forEach(function (n) { items.push({ mark: degraded ? "⚠" : "ⓘ", text: n, warn: degraded }); });
+    if ((lj.status === "partial" || lj.status === "fallback") && !extra.length && !str(lj.fallback))
+      items.push({ mark: lj.status === "partial" ? "⚠" : "↻", text: lj.status === "partial" ? "partial answer" : "substitute source", warn: true,
+                   tip: "Part of this answer is missing or came from a substitute source." });
+    return items;
+  };
+  /**
+   * Every card's footer, one rule for all: a single muted line that never carries more than one sentence.
+   *   left:  one warning or note shown as it is, or one "⚠ N notes" / "ⓘ N notes" chip; the units / convention (short,
+   *          clipped, full on hover); a row count only when the table shows part of its rows; cached / delayed badges
+   *   right: the data's as-of date (or the fetch time)
+   * Everything else (sources with their series ids, row and column counts, the full convention, every note) is in the
+   * details panel: click anywhere on the footer. The card header already names the source, so the footer does not.
+   * info: { text, warn, conv, count, details: [lines], latest } from the renderer; env: the answer's envelope.
+   */
+  T.renderFooter = function (foot, env, info, ctx) {
+    env = env && typeof env === "object" ? env : {};
+    info = info || {};
+    ctx = ctx || {};
+    foot.onclick = null; foot.onkeydown = null;
+    foot.classList.remove("has-details");
+    foot.removeAttribute("tabindex"); foot.removeAttribute("role");
+    var items = T.trustItems(env);
+    // the renderer's own warnings (a board mostly empty, no upcoming date, the EIA 5,000-row cap), first
+    [].concat(info.warn || []).filter(str0).reverse().forEach(function (w) { items.unshift({ mark: "⚠", text: w, warn: true }); });
+    var warns = items.filter(function (i) { return i.warn; });
+    var conv = str0(info.conv), text = str0(info.text);
+    var tipAll = items.map(function (i) { return i.mark + " " + i.text; }).join("\n");
+    if (items.length === 1) {
+      foot.appendChild(el("span", { class: (warns.length ? "stale-note foot-warn" : "info-note foot-grow"), title: items[0].tip || items[0].text }, items[0].mark + " " + items[0].text));
+    } else if (warns.length) {
+      // a warning stays readable (stale, partial, capped): the first one in words, the rest counted
+      foot.appendChild(el("span", { class: "stale-note foot-warn", title: tipAll }, "⚠ " + warns[0].text));
+      foot.appendChild(el("button", { type: "button", tabindex: "-1", class: "notes-chip warn", title: tipAll }, "+" + (items.length - 1)));
+    } else if (items.length) {
+      foot.appendChild(el("button", { type: "button", tabindex: "-1", class: "notes-chip", title: tipAll }, "ⓘ " + items.length + " notes"));
+    }
+    if (text) foot.appendChild(el("span", { class: "foot-note foot-grow", title: text }, text));
+    if (conv) foot.appendChild(el("span", { class: "conv-note foot-grow", title: conv }, conv));
+    if (str0(info.count)) foot.appendChild(el("span", { class: "count-note" }, info.count));
+    if (!str0(env.stale) && str0(env.cached)) foot.appendChild(el("span", { class: "cache-note", title: env.cached }, /refreshing/.test(env.cached) ? "cached · refreshing" : "cached"));
+    if (str0(env.delayed)) foot.appendChild(el("span", { class: "delay-note", title: env.delayed }, "delayed"));
+    var asOf = ctx.asOf;
+    if (asOf) {
+      var latest = str0(info.latest), fetched = /^updated /.test(asOf.text);
+      foot.appendChild(el("span", { class: "as-of", title: (latest && fetched ? asOf.text + " · " : "") + (asOf.title || "") },
+        latest && fetched ? "latest " + latest : asOf.text));
+    }
+    if (!foot.childNodes.length) return;
+    // the whole footer opens (and closes) the details: by mouse, or Tab then Enter / Space
+    foot.classList.add("has-details");
+    foot.setAttribute("tabindex", "0"); foot.setAttribute("role", "button");
+    foot.setAttribute("aria-label", "Details: notes, units, counts and sources");
+    var open = false;
+    function toggle(anchor) {
+      if (open) { T.closePop(); return; }
+      open = true;
+      T.popover(anchor, T.footerDetails(items, env, info, ctx), { width: 440, onClose: function () { open = false; } });
+    }
+    foot.onclick = function (ev) {
+      if (ev && ev.target && ev.target.closest && ev.target.closest("a")) return;
+      if (ev) ev.stopPropagation();
+      var hit = ev && ev.target && ev.target !== foot && ev.target.closest ? ev.target.closest(".w-foot > *") : null;
+      toggle(hit || foot.firstChild || foot);
+    };
+    foot.onkeydown = function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(foot.firstChild || foot); } };
+  };
+  /** The footer's details panel: notes, units, the table's counts, sources (linked) and dates. */
+  T.footerDetails = function (items, env, info, ctx) {
+    var box = el("div", { class: "notes-pop" });
+    function section(name, kids) {
+      if (!kids.length) return;
+      box.appendChild(el("div", { class: "notes-head" }, name));
+      kids.forEach(function (k) { box.appendChild(k); });
+    }
+    function line(mark, text, cls) { return el("div", { class: "notes-item" + (cls ? " " + cls : "") }, [el("span", { class: "notes-mark" }, mark), el("span", null, text)]); }
+    section("Notes", items.map(function (i) { return line(i.mark, i.tip ? i.text + " (" + i.tip + ")" : i.text, i.warn ? "warn" : ""); }));
+    section("Units and conventions", str0(info.conv) ? [line("·", info.conv)] : []);
+    var data = (info.details || []).filter(str0).map(function (d) { return line("·", d); });
+    if (str0(info.text)) data.unshift(line("·", info.text));
+    if (str0(env.cached)) data.push(line("·", env.cached));
+    if (str0(env.delayed)) data.push(line("·", env.delayed));
+    if (ctx.asOf) data.push(line("·", ctx.asOf.text + (ctx.asOf.title ? " · " + ctx.asOf.title : "")));
+    section("Data", data);
+    var src = (ctx.sources || []).filter(function (s) { return s && s.name; }).map(function (s) {
+      var u = s.url && T.safeUrl(s.url);
+      var name = u ? el("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, s.name) : el("span", null, s.name);
+      return el("div", { class: "notes-item" }, [el("span", { class: "notes-mark" }, "·"), el("span", null, [name, s.detail ? " · " + s.detail : ""])]);
+    });
+    section("Sources", src);
+    return box;
+  };
+  /** Kept for callers that only draw the envelope's notes (no counts, units or dates). */
+  T.renderTrust = function (foot, lj) { T.renderFooter(foot, lj, {}, {}); };
+  function str0(x) { return typeof x === "string" && x ? x : ""; }
+  /** What a chart's footer says: its warning, and its convention unless the chart already prints it. */
+  T.chartFooterInfo = function (d) {
+    var hasAnnot = !!(d && d.layout && Array.isArray(d.layout.annotations) && d.layout.annotations.length);
+    return { warn: (d && typeof d.warning === "string") ? d.warning : "", conv: (!hasAnnot && d && typeof d.convention === "string") ? d.convention : "" };
   };
   T.chartFooterNote = function (d) {
-    var hasAnnot = !!(d && d.layout && Array.isArray(d.layout.annotations) && d.layout.annotations.length);
-    var conv = (!hasAnnot && d && typeof d.convention === "string") ? d.convention : "";
-    var warn = (d && typeof d.warning === "string") ? d.warning : "";
-    return (warn ? "⚠ " + warn + (conv ? " · " : "") : "") + conv;
+    var x = T.chartFooterInfo(d);
+    return (x.warn ? "⚠ " + x.warn + (x.conv ? " · " : "") : "") + x.conv;
   };
+
 
   // At most a few requests at a time per backend: bursts make upstream sources (Yahoo especially) return nothing.
   var slots = {}, MAX_PARALLEL = 5;
@@ -856,11 +954,15 @@
           opts = (ctl.transforms || []).map(function (v) { return { label: TF_LABELS[v] || v, value: v }; });
           if (opts.length < 2) return;
         } else {
+          // a strip the answer drives (x_consensus EPS basis): shown only when the answer names the value it used
+          if (s.controls && !(lastJson && ctl[s.param])) return;
           var p = def.params.filter(function (x) { return x.paramName === s.param; })[0];
           opts = (p && p.options) || [];
         }
         var box = el("div", { class: "ptabs" });
         var val = s.kind === "transform" ? (cur.transform || ctl.transform) : s.kind === "range" ? cur.range : cur[s.param];
+        // a strip the answer drives shows the value actually rendered (e.g. GAAP fallback on a GAAP-only ticker)
+        if (s.controls && !empty(ctl[s.param])) val = ctl[s.param];
         if (s.kind === "range" && empty(val)) {
           var since = cur.since || cur.start;
           if (since) box.appendChild(chip("Since " + String(since).slice(0, 4), true, null, "The card's own start year (set in the settings); pick a range to override it."));
@@ -962,15 +1064,21 @@
         : "Try another source with the selector at the top of this card (" + (alts ? alts.length : list.length + 1) + " available).";
     }
     /** Every card type's footer: sources, status and notes from the envelope, and the data's own as-of date. */
+    // extra: a short visible text (string), or { text, warn, conv, count, details, latest } (T.renderFooter)
+    var stampEnv = null, stampAt = "", stampInfo = {};
     function stamp(extra) {
       foot.textContent = "";
       var env = lastEnvelope || lastJson;
-      var line = T.sourceLine(sources());
-      if (line) foot.appendChild(el("span", { class: "src-line", title: line }, line));      // part of the card, never clipped; PNG exports carry it too
-      T.renderTrust(foot, env);
-      if (extra) foot.appendChild(el("span", { class: "foot-note", title: extra }, extra));
-      var asOf = T.asOfText(env, T.mtlNow());
-      foot.appendChild(el("span", { class: "as-of", title: asOf.title, style: { marginLeft: "auto" } }, asOf.text));
+      var info = typeof extra === "string" ? { text: extra } : (extra || {});
+      // the fetch time is the answer's, not the moment a sort, a filter or a failed refresh redraws the footer
+      if (env !== stampEnv || !stampAt) { stampEnv = env; stampAt = T.mtlNow(); }
+      stampInfo = info;
+      T.renderFooter(foot, env, info, { asOf: T.asOfText(env, stampAt), sources: sources() });
+    }
+    /** A footer cleared with the card's body: no details left behind from the previous answer. */
+    function clearFoot() {
+      foot.textContent = ""; foot.onclick = null; foot.onkeydown = null;
+      foot.classList.remove("has-details"); foot.removeAttribute("tabindex"); foot.removeAttribute("role");
     }
 
     // ---------- export (same ⤓ menu on every card that shows data) ----------
@@ -1107,7 +1215,10 @@
           period: eff().period, periodOptions: pp && pp.options, show: (ctx.overrides ? ctx.overrides(item) : {})._stmtview,
           onPeriod: function (v) { if (ctx.setView) ctx.setView(item, "period", v); else { item.params.period = v; ctx.onChange(); refresh(true); } },
           onShow: function (v) { if (ctx.setView) ctx.setView(item, "_stmtview", v === "values" ? null : v); },
-          onCount: function (t) { stamp(t); }
+          onCount: function (t) {
+            stamp({ warn: lastJson && typeof lastJson.warning === "string" ? lastJson.warning : "",
+                    conv: lastJson && typeof lastJson.convention === "string" ? lastJson.convention : "", details: [t] });
+          }
         });
         if (!tv.baseRows.length) { message("info", noData()); tv = null; }
         return;
@@ -1120,11 +1231,12 @@
         spec: T.colSpec ? T.colSpec(def.widgetId) : null, itemCols: item.cols, cols: ctx.colsel ? ctx.colsel(item) : null,
         curated: ctx.backend.id === "x", calendar: /calendar|upcoming/i.test(def.widgetId || ""),
         onAction: function (param, value, row) { return ctx.broadcast(item, param, value, row); },
-        onCount: function (t) {
+        onCount: function (t, m) {
           var conv = lastJson && typeof lastJson.convention === "string" ? lastJson.convention : "";   // e.g. total return vs price change
           // a board that came back mostly empty says so (review C4), rather than a table of dashes
-          var warn = (lastJson && typeof lastJson.warning === "string" ? lastJson.warning : "") || noUpcoming;
-          stamp((warn ? "⚠ " + warn + " · " : "") + t + capNote() + (conv ? " · " + conv : ""));
+          var warn = [lastJson && typeof lastJson.warning === "string" ? lastJson.warning : "", noUpcoming, capNote()];
+          // the row count shows only when the table shows part of its rows (a filter); the rest is in the details
+          stamp({ warn: warn, conv: conv, count: m && m.partial ? m.countText : "", details: [t], latest: m && m.latest });
         }
       });
       if (item.flip != null && tv.canTranspose) tv.setTranspose(item.flip);
@@ -1139,12 +1251,14 @@
       if (!item.chart) { item.chart = T.guessChart(tv.cols, tv.baseRows); item._guessedChart = true; }
       var qc = T.quickChart(body, tv, item.chart, function () { delete item._guessedChart; ctx.onChange(); });
       plotNode = qc.plot;
-      stamp(tv.baseRows.length.toLocaleString() + " rows" + capNote());
+      stamp({ warn: [lastJson && typeof lastJson.warning === "string" ? lastJson.warning : "", capNote()],
+              conv: lastJson && typeof lastJson.convention === "string" ? lastJson.convention : "",
+              details: [tv.baseRows.length.toLocaleString() + " rows"] });
     }
     /** The backend returns only the latest 5,000 rows of an EIA dataset unless a limit is set: tables and charts say so. */
     function capNote() {
       var eia = /\/api\/v1\/eia\//.test(def.endpoint) || String(eff().provider || "").toLowerCase() === "eia";
-      return eia && tv && tv.baseRows.length === 5000 && empty(eff().limit) ? " · latest 5,000 rows; filter, set dates or a limit for more" : "";
+      return eia && tv && tv.baseRows.length === 5000 && empty(eff().limit) ? "Latest 5,000 rows only: filter, set dates or a limit for more" : "";
     }
     function renderMarkdown(d) {
       var text;
@@ -1191,7 +1305,8 @@
         list.appendChild(it);
       });
       body.appendChild(list);
-      stamp((meta0.subject ? meta0.subject + " · " : "") + rows.length + (meta0.order ? " stories" : " articles") + (meta0.order === "rank" ? ", most material first" : ""));
+      stamp({ text: [meta0.subject, meta0.order === "rank" ? "most material first" : ""].filter(Boolean).join(" · "),
+              details: [rows.length + (meta0.order ? " stories" : " articles")] });
     }
     function renderFiles(list) {
       if (!Array.isArray(list)) list = list ? [list] : [];
@@ -1223,7 +1338,7 @@
       if (list.length > 1) body.appendChild(bar);
       body.appendChild(view);
       show(0);
-      stamp(list.length + (list.length === 1 ? " document" : " documents"));
+      stamp({ details: [list.length + (list.length === 1 ? " document" : " documents")] });
     }
 
     function renderData() {
@@ -1243,7 +1358,7 @@
             var pt = ev && ev.points && ev.points[0], v = pt && pt.customdata;
             if (v != null && v !== "") ctx.broadcast(item, clickParam, Array.isArray(v) ? v[0] : v);
           });
-          stamp(T.chartFooterNote(d));
+          stamp(T.chartFooterInfo(Object.assign({}, d, { layout: fig && fig.layout })));
         } else if (def.type === "chart") {
           renderTable(d.results);
         } else if (def.type === "markdown") {
@@ -1280,12 +1395,12 @@
       abort = new AbortController();
       var p = eff();
       if (item._nocover) {
-        drawTools(); foot.textContent = "";
+        drawTools(); clearFoot();
         return message("info", item._nocover.text, item._nocover.hint);
       }
       // a group that waits for a pick from another card (Bond, set by clicking a CUSIP): say how to pick, fetch nothing
       var waiting = (ctx.groupsOf ? ctx.groupsOf(item) : []).filter(function (g) { return g.prompt && empty(g.value); })[0];
-      if (waiting) { drawTools(); foot.textContent = ""; return message("info", waiting.prompt); }
+      if (waiting) { drawTools(); clearFoot(); return message("info", waiting.prompt); }
       delete item._keyBlocked;
       if (item.needsKey) {                        // the dashboard builder knows this key is not set: say so without a doomed request
         item._keyBlocked = true;
@@ -1293,7 +1408,7 @@
           source: srcName(), provider: provName(), hasFreeOnTab: ctx.hasFreeOnTab ? ctx.hasFreeOnTab(item) : false
         });
         var ksh = sibsHint(true);
-        drawTools(); foot.textContent = "";
+        drawTools(); clearFoot();
         return message("info", kc.text, ksh ? kc.hint + " " + ksh : kc.hint);
       }
       var missing = missingParams(p);
@@ -1309,7 +1424,7 @@
       try {
         if (isFrame) {
           var unsup = T.frameUnsupported(def, p);
-          if (unsup) { clearBody(); drawTools(); foot.textContent = ""; return message("info", unsup.text, unsup.hint); }
+          if (unsup) { clearBody(); drawTools(); clearFoot(); return message("info", unsup.text, unsup.hint); }
           var frameSrc = endpoint + qs(p);
           if (ctx.backend.id === "x") {
             // a terminal view picks the document ({frame} or {message}); the frame then loads the backend's viewer directly,
@@ -1332,7 +1447,7 @@
           if (ctx.backend.id !== "x" && T.DEMO && typeof T.DEMO.resolveFrame === "function") {
             var demoFrame = T.DEMO.resolveFrame(frameSrc, def, p);
             if (!demoFrame) {
-              clearBody(); drawTools(); foot.textContent = "";
+              clearBody(); drawTools(); clearFoot();
               return message("info", "Not included in this frozen preview.", "Interactive embedded frames run locally. Download Libre Terminal for live data across all 28 dashboards and any global ticker.");
             }
             frameSrc = demoFrame;
@@ -1408,7 +1523,7 @@
         }
         if (item.manual && !force) {
           // the dashboard marked this dataset as too heavy to fetch automatically
-          clearBody(); foot.textContent = ""; drawTools();
+          clearBody(); clearFoot(); drawTools();
           var ask = el("div", { class: "msg center" }, [el("span", null, item.manual), el("button", { class: "btn", type: "button", onclick: function () { load(true); } }, "Load it")]);
           body.appendChild(ask);
           return;
@@ -1470,21 +1585,22 @@
         failed = false;
         slowRetries = 0;
         if (ctx.backend.id === "x" && json && Array.isArray(json.results)) json.results.forEach(function (r) { if (r && r.symbol && r.name) T.sec.learn(r.symbol, r.name); });   // names for recent tickers
-        if (json == null) { drawTools(); foot.textContent = ""; return message("info", noData(), sibsHint()); }
+        if (json == null) { drawTools(); clearFoot(); return message("info", noData(), sibsHint()); }
         renderData();
       } catch (e) {
         if (e && e.name === "AbortError") return;
         if (my !== seq || !alive) return;
         if (e && Array.isArray(e.sources) && e.sources.length) { answerSources = e.sources; paintSource(); }
         var msg = e && e.message || String(e);
-        if (quiet) { stamp("auto-refresh failed — showing previous data"); return; }
+        if (quiet) { stamp(Object.assign({}, stampInfo, { warn: ["Auto-refresh failed: showing the previous data"].concat(stampInfo.warn || []) })); return; }
         if (msg === "TOO_LARGE") {
-          foot.textContent = ""; drawTools();
+          clearFoot(); drawTools();
           if (item.compact) { item.compact = false; drawParams(); }
           return message("info", "This result is very large (" + Math.round(e.size / 1e6) + " MB).", "Narrow it with the filters above, or press ↻ to load all of it anyway.");
         }
-        lastJson = null;
-        foot.textContent = ""; drawTools();
+        lastJson = null; lastEnvelope = null;
+        if (def.strip) drawStrip();
+        clearFoot(); drawTools();
         var backendGone = e && e.backendDown;
         if (!backendGone && /Failed to fetch|NetworkError|Load failed/i.test(msg)) {
           var up = await T.request(base + "/", { mode: "no-cors", timeout: 5000 }).then(function () { return true; }, function () { return false; });
@@ -1594,7 +1710,7 @@
       drawParams(); paintTitle(); paintSource();
       if (had) {
         if (abort) { abort.abort(); abort = null; }
-        if (isFrame || lastJson !== null) { lastJson = null; message("load", "Waiting…"); }
+        if (isFrame || lastJson !== null) { lastJson = null; lastEnvelope = null; if (def.strip) drawStrip(); message("load", "Waiting…"); }
       }
       return had;
     }
