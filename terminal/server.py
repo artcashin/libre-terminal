@@ -579,9 +579,14 @@ class Handler(BaseHTTPRequestHandler):
     def _run_view(self, name: str, params: dict, workspace: bool = False):
         """Run one view (inside an admission slot) and answer: the envelope on success, the error object otherwise."""
         try:
+            if workspace and name == "earnings_release":
+                params = dict(params, fiscal_label=True)
             result = composite.dispatch(name, params)
             if workspace and name == "earnings_reports":
-                return self._json(200, result["results"])
+                choices = result["results"]
+                relative = [{"value": "FY0", "label": "FY0 · Latest release this fiscal year"},
+                            {"value": "FQ-1", "label": "FQ-1 · Previous fiscal quarter"}]
+                return self._json(200, choices[:1] + relative + choices[1:])
             if workspace and name == "earnings_release":
                 if result.get("_message"):
                     return self._json(404, {"detail": result["_message"]})
