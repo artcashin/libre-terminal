@@ -2514,9 +2514,9 @@ window.__fcPromise = (async function (T) {
       q(".chat-enable").click();
       await tick(30);
       ok(JSON.stringify(lastPost("/api/chat/enable")) === JSON.stringify({ enabled: true }), "chat: Enable posts {enabled: true}");
-      ok(T.chat.view().tab === "list" && q(".chat-rows") && row(GID) && row("dms") && !q(".chat-list") && !q(".chat-compose"), "chat: after Enable the drawer lands on the chat list, not inside a room");
-      ok(/Global room/.test(row(GID).querySelector(".chat-row-label").textContent) && row("dms").querySelector(".chat-row-label").textContent === "Direct messages"
-        && !q(".chat-row-toggle") && !q("select.chat-notify") && !q(".chat-join-name") && q(".chat-to-settings"), "chat: the Chats tab is a plain switcher (global room, direct messages); management lives in Settings");
+      ok(T.chat.view().tab === "list" && q(".chat-rows") && row(GID) && q(".chat-quick") && !q(".chat-list") && !q(".chat-compose"), "chat: after Enable the drawer lands on the chat list, not inside a room");
+      ok(/Global room/.test(row(GID).querySelector(".chat-row-label").textContent) && /^PeopleNo conversations yet/.test(q(".chat-switch").textContent) && /Rooms/.test(q(".chat-switch").textContent)
+        && !q(".chat-row-toggle") && !q("select.chat-notify") && !q(".chat-join-name") && q(".chat-to-settings"), "chat: the Chats tab is a switchboard (quick box, People first, then Rooms); management lives in Settings");
       ok(!row(GID).querySelector(".chat-leave") && !q(".chat-leave"), "chat: the global room has no Leave in the list");
       ok(feedsFor(GID).length === 0 && !seen.some(function (s) { return /feed\?scope=dm/.test(s); }), "chat: landing on the list fetches no chat's history");
       q(".chat-to-settings").click();
@@ -3112,6 +3112,177 @@ window.__fcPromise = (async function (T) {
     } finally {
       document.removeEventListener("click", blockDownload, true);
       URL.createObjectURL = keepCreate; URL.revokeObjectURL = keepRevoke;
+      T.chat.close();
+      T.chat.reset();
+      T.chat.applyState({ enabled: false, identity: null, relays: [] });
+      T.request = origReq;
+      if (keepStatus) T.chat.applyState(keepStatus);
+    }
+  })();
+
+  // ---- Contacts-first chat: switchboard (People, Requests, Rooms), quick box, message requests, DM edit / unsend,
+  // contact card QR and the strangers setting. T.request is stubbed for the whole block; nothing touches S.state.
+  await (async function () {
+    var origReq = T.request, keepStatus = T.chat.state(), keepConfirm = window.confirm;
+    var ME = "a".repeat(64), BOB = "b".repeat(64), MAL = "e".repeat(64), GID = "f0".repeat(32);
+    var XSS = '<img src=x onerror="window.__r3Xss=1">', CARD = "ltcontact1" + "qpzry9x8".repeat(6);
+    var seen = [], posts = [];
+    var reqNow = [{ peer: MAL, npub: "npub1mal", name: "mal", count: 2, last_ts: 1766000100, preview: "click https://evil.example now " + XSS }];
+    var threadsNow = [{ peer: BOB, npub: "npub1bob", name: "bobby", last_ts: 1766000200, unread: 2, has_inbox: true, nickname: "Bob", contact: true, origin: "card", preview: "see you at 9", last_mine: false }];
+    var contactsNow = [{ pubkey: BOB, npub: "npub1bob", nickname: "Bob", note: "", updated_at: 1, profile_name: "bobby", origin: "card" }];
+    var st = { enabled: true, identity: { pubkey: ME, npub: "npub1test", name: "me", locked: false, exists: true }, relays: [{ url: "wss://r1.example", state: "connected", connected: true, last_error: "" }],
+      rooms: [{ id: GID, kind: "global", name: "global", open: true, notify_closed: "none", removable: false, locked: false, unread: 0, mentions: 0 }],
+      dms_open: true, dms_notify_closed: "none", unread: { room: 0, dm: 2 }, unread_mentions: 0, cursor: 0, pow_min: 0, dm_relays: [], requests: 1, dm_strangers: "requests" };
+    function m(c, extra) { return Object.assign({ seq: 1, id: c.repeat(64), kind: 14, pubkey: BOB, created_at: 1766000000, scope: "dm", peer: BOB, reply_to: null, content: "", tags: [], deleted: false, edited_at: 0 }, extra); }
+    var bobFeed = [m("1", { pubkey: ME, content: "price 101" }), m("2", { seq: 2, content: "see you at 9" }),
+      m("3", { seq: 3, pubkey: ME, scope: "dmctl", content: "price 102", created_at: 1766000050, tags: [["lt-edit", "1".repeat(64)]] }),
+      m("4", { seq: 4, pubkey: BOB, scope: "dmctl", content: "forged", created_at: 1766000060, tags: [["lt-edit", "1".repeat(64)]] })];
+    var malFeed = [m("5", { seq: 5, pubkey: MAL, peer: MAL, scope: "dmreq", content: "click https://evil.example now $AAPL " + XSS, tags: [["lt-card", "d", "c"]] })];
+    var qrRows = []; for (var i = 0; i < 21; i++) qrRows.push(i % 2 ? "101010101010101010101" : "010101010101010101010");
+    function resp(code, obj) { return Promise.resolve(new Response(JSON.stringify(obj), { status: code, headers: { "content-type": "application/json" } })); }
+    function tick(ms) { return new Promise(function (r) { setTimeout(r, ms || 0); }); }
+    function drawer() { return document.getElementById("chat-drawer"); }
+    function q(sel) { var d = drawer(); return d ? d.querySelector(sel) : null; }
+    function qa(sel) { var d = drawer(); return d ? [].slice.call(d.querySelectorAll(sel)) : []; }
+    function msg(c) { return q('.chat-msg[data-id="' + c.repeat(64) + '"]'); }
+    function lastPost(url) { var p = posts.filter(function (x) { return x.url === url; }); return p.length ? p[p.length - 1].body : null; }
+    function submit(form) { form.dispatchEvent(new Event("submit", { cancelable: true })); }
+    T.request = function (url, opts) {
+      url = String(url); seen.push(((opts && opts.method) || "GET") + " " + url);
+      if (url.indexOf("/api/chat/") !== 0) return origReq(url, opts);
+      var body = opts && opts.body ? JSON.parse(opts.body) : null;
+      if (body) posts.push({ url: url, body: body });
+      if (url === "/api/chat/status") return resp(200, st);
+      if (url.indexOf("/api/chat/feed") === 0 && /wait=25/.test(url)) {
+        return new Promise(function (res, rej) {
+          var s = opts && opts.signal;
+          if (s) s.addEventListener("abort", function () { var e = new Error("aborted"); e.name = "AbortError"; rej(e); });
+        });
+      }
+      if (url.indexOf("/api/chat/feed?scope=dm&peer=" + BOB + "&cursor=0") === 0) return resp(200, { cursor: 4, events: bobFeed, profiles: {}, relays: st.relays, errors: [] });
+      if (url.indexOf("/api/chat/feed?scope=dmreq&peer=" + MAL + "&cursor=0") === 0) return resp(200, { cursor: 5, events: malFeed, profiles: {}, relays: st.relays, errors: [] });
+      if (url.indexOf("/api/chat/feed") === 0) return resp(200, { cursor: 0, events: [], profiles: {}, relays: st.relays, errors: [] });
+      if (url === "/api/chat/dms") return resp(200, { threads: threadsNow, requests: reqNow, decrypt_failed: 0 });
+      if (url === "/api/chat/contacts") return resp(200, { contacts: contactsNow });
+      if (url === "/api/chat/requests") {
+        if (body.action === "accept") {
+          reqNow = [];
+          threadsNow = threadsNow.concat([{ peer: MAL, npub: "npub1mal", name: "mal", last_ts: 1766000100, unread: 1, nickname: "mal", contact: true, origin: "accepted", preview: "hi", last_mine: false }]);
+          contactsNow = contactsNow.concat([{ pubkey: MAL, npub: "npub1mal", nickname: "mal", note: "", updated_at: 2, profile_name: "mal", origin: "accepted" }]);
+          st = Object.assign({}, st, { requests: 0 });
+        }
+        return resp(200, { ok: true, threads: threadsNow, requests: reqNow, contacts: contactsNow });
+      }
+      if (url === "/api/chat/card" && !body) return resp(200, { code: CARD, qr: qrRows, npub: "npub1test", name: "me", relays: [] });
+      if (url === "/api/chat/card" && body.action === "read") return resp(200, { pubkey: "c".repeat(64), npub: "npub1carol", name: "Carol <b>", relays: [], has_intro: true, is_me: false, is_contact: false, nickname: "" });
+      if (url === "/api/chat/card" && body.action === "add") return resp(200, { ok: true, contact: { pubkey: "c".repeat(64), nickname: body.nickname, origin: "card" }, hello: { sent: true }, contacts: contactsNow });
+      if (url === "/api/chat/send") return resp(200, { id: "6".repeat(64), seq: 6, relays: {}, relay_details: {} });
+      if (url === "/api/chat/delete") return resp(200, { id: body.id, deletion_id: "7".repeat(64), relays: {} });
+      if (url === "/api/chat/read") return resp(200, { ok: true, unread: { room: 0, dm: 0 }, unread_mentions: 0, rooms: st.rooms });
+      if (url === "/api/chat/settings") { st = Object.assign({}, st, body); return resp(200, st); }
+      return resp(404, { detail: "Unknown chat route.", code: "not_found" });
+    };
+    var stateBefore = JSON.stringify(T.S.state);
+    try {
+      T.chat.reset();
+      T.chat.applyState(st);
+      T.chat.open();
+      await tick(60);
+      var sw = q(".chat-switch"), bobRow = q('.chat-person[data-peer="' + BOB + '"]');
+      ok(q(".chat-quick") && sw && /^People/.test(sw.textContent) && sw.textContent.indexOf("Rooms") > sw.textContent.indexOf("Bob"), "chat r3: the Chats tab is a switchboard: quick box, People first, Rooms after");
+      ok(bobRow && bobRow.querySelector(".chat-row-label").textContent === "Bob" && bobRow.querySelector(".chat-verified") && bobRow.querySelector(".chat-row-unread").textContent === "2"
+        && bobRow.querySelector(".chat-row-preview").textContent === "see you at 9", "chat r3: a contact's row shows the nickname, the card mark, unread count and the last message");
+      ok(q(".chat-requests-row") && q(".chat-requests-count").textContent === "1" && !q(".chat-requests-row .chat-badge"), "chat r3: Message requests is a quiet row (count, no badge)");
+      ok(document.getElementById("chat-badge").textContent === "2", "chat r3: requests never add to the Chat button badge");
+      ok(/lobby/.test(q('.chat-row[data-chat="' + GID + '"] .chat-row-kind').textContent), "chat r3: the global room is labelled the lobby");
+
+      // quick box: filter, Enter opens the first match
+      var qi = q(".chat-quick");
+      qi.value = "zz"; qi.dispatchEvent(new Event("input"));
+      ok(!q('.chat-person[data-peer="' + BOB + '"]') && q('.chat-row[data-chat="' + GID + '"]').classList.contains("hidden"), "chat r3: the quick box filters people and rooms");
+      qi = q(".chat-quick"); qi.value = "bo"; qi.dispatchEvent(new Event("input"));
+      ok(q('.chat-person[data-peer="' + BOB + '"]'), "chat r3: a matching name stays");
+      submit(q(".chat-quick-form"));
+      await tick(40);
+      ok(T.chat.view().tab === "dms" && T.chat.view().peer === BOB && q(".chat-thread-bar .chat-verified"), "chat r3: Enter in the quick box opens the first match (with the card mark in the header)");
+
+      // edits and unsends
+      var m1 = msg("1");
+      ok(m1 && m1.querySelector(".chat-text").textContent === "price 102" && m1.querySelector(".chat-edited") && !qa(".chat-msg").some(function (r) { return /forged/.test(r.textContent); }),
+        "chat r3: the author's edit applies; a control naming someone else's message is ignored");
+      ok(m1.querySelector(".chat-act-edit") && m1.querySelector(".chat-act-unsend") && !msg("2").querySelector(".chat-act-edit"), "chat r3: Edit and Unsend on own DMs only");
+      ok(!msg("3") && !msg("4"), "chat r3: control rows are never shown as messages");
+      m1.querySelector(".chat-act-edit").click();
+      await tick(5);
+      ok(/Editing your message/.test(q(".chat-replybar").textContent) && !q(".chat-replybar").classList.contains("hidden") && q(".chat-compose textarea").value === "price 102", "chat r3: Edit fills the composer and says so");
+      q(".chat-compose textarea").value = "price 103";
+      q(".chat-send").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/send")) === JSON.stringify({ scope: "dm", content: "price 103", peer: BOB, edit: "1".repeat(64) }) && msg("1").querySelector(".chat-text").textContent === "price 103"
+        && q(".chat-replybar").classList.contains("hidden"), "chat r3: sending an edit posts {edit: id} and updates the row");
+      window.confirm = function () { return true; };
+      msg("1").querySelector(".chat-act-unsend").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/delete")) === JSON.stringify({ id: "1".repeat(64) }) && /Message unsent/.test(msg("1").textContent) && /Best effort/.test(q(".chat-note").textContent),
+        "chat r3: Unsend posts /api/chat/delete, shows the message unsent and says it is best effort");
+
+      // message requests
+      T.chat.openRequests();
+      await tick(40);
+      var rq = q('.chat-request[data-peer="' + MAL + '"]');
+      ok(rq && /evil\.example/.test(rq.querySelector(".chat-row-preview").textContent) && drawer().querySelectorAll("img").length === 0, "chat r3: the requests list shows each request as text");
+      window.confirm = function () { return false; };
+      rq.querySelector(".chat-req-block").click();
+      await tick(10);
+      ok(!lastPost("/api/chat/requests"), "chat r3: Block asks first; a cancelled confirm posts nothing");
+      rq.querySelector(".chat-row-name").click();
+      await tick(40);
+      ok(T.chat.view().tab === "dms" && T.chat.view().peer === MAL && seen.some(function (s) { return s.indexOf("GET /api/chat/feed?scope=dmreq&peer=" + MAL) === 0; }), "chat r3: opening a request reads its messages (scope dmreq)");
+      var rm = msg("5");
+      ok(rm && /https:\/\/evil\.example/.test(rm.textContent) && !rm.querySelector("a") && !rm.querySelector(".chat-ticker") && !rm.querySelector(".chat-card") && !rm.querySelector(".chat-actions"),
+        "chat r3: a request's text is inert: no link, ticker, card or action");
+      ok(!q(".chat-compose") && q(".chat-req-banner .chat-req-accept") && !seen.some(function (s) { return /POST \/api\/chat\/read/.test(s) && /dmreq/.test(s); }), "chat r3: no composer in a request, only Accept / Ignore / Block");
+      q(".chat-req-banner .chat-req-accept").click();
+      await tick(50);
+      ok(JSON.stringify(lastPost("/api/chat/requests")) === JSON.stringify({ action: "accept", peer: MAL }) && T.chat.view().tab === "dms" && T.chat.view().peer === MAL && q(".chat-compose"),
+        "chat r3: Accept posts the request action and opens the conversation with a composer");
+
+      // my card and adding from a card
+      T.chat.setTab("contacts");
+      await tick(20);
+      q(".chat-card-show").click();
+      await tick(30);
+      var svg = q("svg.chat-qr");
+      ok(svg && svg.querySelector("path").getAttribute("d").length > 100 && svg.getAttribute("viewBox") === "0 0 29 29" && q(".chat-card-code").value === CARD && drawer().querySelectorAll("img").length === 0,
+        "chat r3: Show my card draws the QR as inline SVG (quiet zone included) next to the card link");
+      T.chat.close();
+      T.chat.open();
+      await tick(30);
+      T.chat.setTab("contacts");
+      await tick(20);
+      ok(!q("svg.chat-qr") && q(".chat-card-show"), "chat r3: the card is not kept once the drawer closes");
+      T.chat.setTab("list");
+      await tick(20);
+      T.chat.quick("  " + CARD.toUpperCase() + " ".trim());
+      await tick(30);
+      ok(lastPost("/api/chat/card").action === "read" && q(".chat-card-peek") && q(".chat-card-peek .chat-card-name").textContent === "Carol <b>" && q(".chat-card-hello input").checked,
+        "chat r3: a card pasted in the quick box is read first: who it is, hello on by default");
+      submit(q(".chat-card-peek"));
+      await tick(40);
+      ok(JSON.stringify(lastPost("/api/chat/card")) === JSON.stringify({ action: "add", code: CARD.toUpperCase(), nickname: "Carol <b>", hello: true }), "chat r3: Add posts the card, the nickname and hello");
+
+      // strangers setting
+      T.chat.setTab("settings");
+      await tick(20);
+      var sel = q("select.chat-strangers");
+      ok(sel && sel.value === "requests", "chat r3: Settings shows what happens to strangers' messages (requests)");
+      sel.value = "drop"; sel.dispatchEvent(new Event("change"));
+      await tick(20);
+      ok(JSON.stringify(lastPost("/api/chat/settings")) === JSON.stringify({ dm_strangers: "drop" }), "chat r3: changing it posts dm_strangers");
+      ok(window.__r3Xss === undefined && JSON.stringify(T.S.state) === stateBefore && !seen.some(function (s) { return /\/api\/state/.test(s); }),
+        "chat r3: nothing ran from untrusted text and S.state is untouched");
+    } finally {
+      window.confirm = keepConfirm;
       T.chat.close();
       T.chat.reset();
       T.chat.applyState({ enabled: false, identity: null, relays: [] });

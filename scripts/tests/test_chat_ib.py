@@ -105,6 +105,14 @@ from chat import events as E  # noqa: E402
 from chat.service import ChatService  # noqa: E402
 from chat.store import ChatStore  # noqa: E402
 
+# Transport tests: strangers' DMs go straight to the inbox and the global room asks no proof of work here; message
+# requests and the global room's proof of work are covered in test_chat_contacts.py.
+import chat.constants as _K  # noqa: E402
+import chat.store as _S  # noqa: E402
+
+_K.GLOBAL_POW_BITS = 0
+_S.DEFAULT_SETTINGS["dm_strangers"] = "allow"
+
 from nostr_fake_relay import FakeRelay  # noqa: E402
 
 PASS = None if os.name == "nt" else "test passphrase"
@@ -139,13 +147,13 @@ def test_store():
         except ValueError:
             check(True, "an over-long note is refused")
         c = st.upsert_contact(PK_B, "  Bob  ", " line\x01one\x7f ", updated_at=100)
-        check(c == {"pubkey": PK_B, "nickname": "Bob", "note": "lineone", "updated_at": 100},
+        check(c == {"pubkey": PK_B, "nickname": "Bob", "note": "lineone", "updated_at": 100, "origin": ""},
               f"nickname stripped, note stripped of control characters (got {c})")
         st.upsert_contact(PK_M, "alice", "")
         st.upsert_contact(PK_O, "Carol")
         check([x["nickname"] for x in st.list_contacts()] == ["alice", "Bob", "Carol"], "contacts sorted by nickname, case-insensitively")
         st.upsert_contact(PK_B, "Bobby", "", updated_at=200)
-        check(st.get_contacts([PK_B]) == {PK_B: {"nickname": "Bobby", "note": "", "updated_at": 200}}, "upsert updates in place")
+        check(st.get_contacts([PK_B]) == {PK_B: {"nickname": "Bobby", "note": "", "updated_at": 200, "origin": ""}}, "upsert updates in place")
         check(set(st.get_contacts()) == {PK_B, PK_M, PK_O}, "get_contacts() returns every contact")
         check(st.delete_contact(PK_O) is True and st.delete_contact(PK_O) is False, "delete_contact -> True, then False")
 
@@ -256,7 +264,8 @@ def test_flow():
         st, _, j = api("POST", "/api/chat/contacts", {"action": "set", "pubkey": PK_B, "nickname": "Bobby B"})
         check(st == 200 and [c["nickname"] for c in j["contacts"]] == ["Bobby B", "Mal"] and j["contacts"][0]["note"] == "",
               f"update a contact (got {j})")
-        check(set(j["contacts"][0]) == {"pubkey", "npub", "nickname", "note", "updated_at", "profile_name"}, "contact fields")
+        check(set(j["contacts"][0]) == {"pubkey", "npub", "nickname", "note", "updated_at", "profile_name", "origin"},
+              "contact fields")
         for bad in ({"action": "set", "pubkey": "zz", "nickname": "x"}, {"action": "set", "pubkey": PK_B, "nickname": ""},
                     {"action": "set", "pubkey": PK_B, "nickname": "  "}, {"action": "set", "pubkey": PK_B, "nickname": "a\x07b"},
                     {"action": "set", "pubkey": PK_B, "nickname": "x" * 65}, {"action": "set", "pubkey": PK_B},

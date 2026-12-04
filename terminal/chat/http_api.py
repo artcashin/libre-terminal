@@ -15,10 +15,13 @@ Contract (every route but status and enable answers 409 {"code": "disabled"} whi
                             "none"|"mentions"|"all", removable, locked, unread, mentions}], dms_open,
                             dms_notify_closed, relays: [{url, state, connected, last_error, last_notice, eose}],
                             relay_urls (the saved room relays, also while no chat is subscribed),
-                            unread: {room, dm}, unread_mentions, cursor, pow_min, dm_relays, dm_decrypt_failed}
-  GET  /api/chat/feed      ?cursor&wait (<= 25 s)&limit (<= 200)&scope=all|room|dm&room_id&peer
-                            -> {cursor, events, profiles, relays, errors}
-  GET  /api/chat/dms       -> {threads, decrypt_failed}
+                            unread: {room, dm}, unread_mentions, cursor, pow_min, dm_relays, dm_decrypt_failed,
+                            dm_strangers: "requests"|"drop"|"allow", requests (message requests waiting)}
+  GET  /api/chat/feed      ?cursor&wait (<= 25 s)&limit (<= 200)&scope=all|room|dm|dmreq&room_id&peer
+                            -> {cursor, events, profiles, relays, errors}; rows of scope "dmctl" are edits / unsends
+                            of a DM (["lt-edit" | "lt-unsend", id]) already applied to the stored row
+  GET  /api/chat/dms       -> {threads, requests, decrypt_failed}
+  GET  /api/chat/card      -> {code, qr, npub, name, relays} (the owner's contact card; no-store)
   GET  /api/chat/contacts  -> {contacts}
   GET  /api/chat/mutes     -> {mutes: [{type: pubkey|event|word, target, reason, updated_at, pubkey?, name?, preview?}]}
                             (the owner's local mutes; a hidden message carries its author and a short preview)
@@ -27,10 +30,14 @@ Contract (every route but status and enable answers 409 {"code": "disabled"} whi
   POST /api/chat/enable    {enabled, passphrase?} -> status
   POST /api/chat/identity  {action: generate|import|unlock|export|profile, ...}; profile {name} -> {pubkey, npub, name}
                             (the name is local and rides inside each message; nothing is published)
-  POST /api/chat/send      {scope: room|dm, room_id?, peer?, content, reply_to?, card?, mentions?}
-                            -> {id, seq, relays, relay_details}
+  POST /api/chat/send      {scope: room|dm, room_id?, peer?, content, reply_to?, card?, mentions?, edit?}
+                            -> {id, seq, relays, relay_details}; edit = id of one of the owner's DMs to replace
+  POST /api/chat/requests  {action: accept|ignore|block, peer, nickname?} -> {ok, threads, requests, contacts}
+  POST /api/chat/card      {action: reset} -> card | {action: read, code} -> {pubkey, npub, name, relays,
+                            has_intro, is_me, is_contact, nickname} | {action: add, code, nickname?, hello?}
+                            -> {ok, contact, hello, contacts}
   POST /api/chat/read      {scope: room|dm, room_id? | peer, seq?} -> {ok, unread, unread_mentions, rooms}
-  POST /api/chat/delete    {id, reason?, room_id?} -> {id, deletion_id, relays}
+  POST /api/chat/delete    {id, reason?, room_id?} -> {id, deletion_id, relays} (one of the owner's DMs: an unsend)
   POST /api/chat/mute      {action: mute|unmute|hide, pubkey | event_id | word, reason?} -> {ok, mutes} (local only)
   POST /api/chat/contacts  {action: set|delete, pubkey, nickname?, note?}
   POST /api/chat/settings  {relays?, dm_relays?, pow_min?, dms_open?, dms_notify_closed?} -> status
@@ -68,7 +75,7 @@ MAX_WAIT_SEC = 25.0
 MAX_LIMIT = 200
 MUTE_SOURCE = "self"                 # the owner's own mutes (local only)
 MAX_WORD_CHARS = 64
-_SETTINGS = ("relays", "dm_relays", "pow_min", "dms_open", "dms_notify_closed")
+_SETTINGS = ("relays", "dm_relays", "pow_min", "dms_open", "dms_notify_closed", "dm_strangers")
 _ROOM_ACTIONS = ("join_name", "create_private", "join_invite", "open", "close", "notify", "leave", "leave_delete",
                  "invite_code")
 _CARD_ID = re.compile(r"[A-Za-z0-9:_.-]{1,128}")
@@ -253,7 +260,8 @@ def status() -> dict:
     return {"enabled": bool(st["enabled"]), "identity": identity, "rooms": st["rooms"], "dms_open": bool(s["dms_open"]),
             "dms_notify_closed": s["dms_notify_closed"], "relays": _relays(svc), "relay_urls": list(s["relays"]), "unread": _unread(svc),
             "unread_mentions": _unread_mentions(svc), "cursor": int(st["latest_seq"]), "pow_min": s["pow_min"],
-            "dm_relays": list(s["dm_relays"]), "dm_decrypt_failed": int(st.get("dm_decrypt_failed", 0))}
+            "dm_relays": list(s["dm_relays"]), "dm_decrypt_failed": int(st.get("dm_decrypt_failed", 0)),
+            "dm_strangers": s["dm_strangers"], "requests": int(st.get("requests", 0))}
 
 
 # ---------------------------------------------------------------------- GET routes
@@ -273,7 +281,7 @@ def _feed(query: dict) -> tuple:
     cursor = max(0, num("cursor", 0, int))
     wait = max(0.0, min(num("wait", 0.0, float), MAX_WAIT_SEC))
     limit = max(1, min(num("limit", MAX_LIMIT, int), MAX_LIMIT))
-    scope, peer = _scope_peer(query)
+    scope, peer = _scope_peer(query, requests=True)
     if not _pollers.acquire(blocking=False):
         _err(429, "poll_limit", "Too many chat updates are waiting; try again shortly.", {"Retry-After": "1"})
     try:
@@ -298,13 +306,15 @@ def _with_cards(e: dict) -> dict:
 def _dms() -> tuple:
     """DM threads, newest first, with unread counts and whether the peer has published inbox relays."""
     svc = service()
-    return 200, {"threads": svc.list_dm_threads(), "decrypt_failed": int(svc.dm_decrypt_failed)}, {}
+    return 200, {"threads": svc.list_dm_threads(), "requests": svc.list_requests(),
+                 "decrypt_failed": int(svc.dm_decrypt_failed)}, {}
 
 
-def _scope_peer(query: dict) -> tuple[str, str]:
-    """(scope, peer): peer is the room id for scope "room" (room_id), a DM partner for scope "dm" (peer)."""
+def _scope_peer(query: dict, requests: bool = False) -> tuple[str, str]:
+    """(scope, peer): peer is the room id for scope "room" (room_id), a DM partner for scope "dm" (peer); the feed
+    also reads one message request (scope "dmreq", peer)."""
     scope = query.get("scope") or "all"
-    if scope not in ("all", "room", "dm"):
+    if scope not in (("all", "room", "dm", "dmreq") if requests else ("all", "room", "dm")):
         _err(400, "bad_request", "scope must be all, room or dm.")
     if scope == "room":
         return scope, _room_id(service(), query.get("room_id", ""))
@@ -496,6 +506,9 @@ def _send(body: dict) -> tuple:
     if reply_to is not None and not is_hex64(reply_to):
         _err(400, "invalid_message", "Invalid reply id.")
     tags = [_card_tag(body["card"])] if body.get("card") is not None else []
+    edit = body.get("edit")
+    if edit is not None and (scope != "dm" or not is_hex64(edit) or reply_to is not None or tags):
+        _err(400, "invalid_message", "edit takes the id of one of your direct messages (no reply or card).")
     mentions = body.get("mentions")
     if mentions is not None:
         if not isinstance(mentions, list) or len(mentions) > MAX_MENTIONS or not all(is_hex64(m) for m in mentions):
@@ -517,7 +530,13 @@ def _send(body: dict) -> tuple:
             peer = _peer_hex(body.get("peer"))
             if peer is None:
                 _err(400, "invalid_message", "peer must be 64 lowercase hex characters or an npub.")
-            res = svc.send_dm(peer, content, reply_to=reply_to, extra_tags=tags or None, mentions=mentions)
+            if edit is not None:
+                row = svc.store.get_event(edit)
+                if row is None or row.get("peer") != peer:
+                    _err(400, "invalid_message", "Only your own messages in this thread can be edited.")
+                res = svc.edit_dm(edit, content)
+            else:
+                res = svc.send_dm(peer, content, reply_to=reply_to, extra_tags=tags or None, mentions=mentions)
         else:
             res = svc.send_room_message(content, reply_to=reply_to, extra_tags=tags or None, mentions=mentions,
                                         room_id=room_id)
@@ -591,6 +610,8 @@ def _delete(body: dict) -> tuple:
         _err(503, "no_identity", "No unlocked identity.")
     try:
         res = svc.delete_message(eid, reason, room_id=room_id)
+    except ConnectionError:                     # a DM unsend is sent like a message
+        _err(503, "all_relays_down", "Disconnected from all relays; retrying.")
     except ValueError as e:
         _state_error(e)
         _err(400, "bad_request", str(e))
@@ -659,6 +680,74 @@ def _contacts_post(body: dict) -> tuple:
     return 200, {"ok": True, "contact": contact, "contacts": svc.list_contacts()}, dict(NO_STORE)
 
 
+def _requests_route(body: dict) -> tuple:
+    """Message requests: accept (the sender becomes a contact), ignore (forget it) or block (mute and forget)."""
+    action = body.get("action")
+    if action not in ("accept", "ignore", "block"):
+        _err(400, "bad_request", "action must be accept, ignore or block.")
+    peer = _peer_hex(body.get("peer"))
+    if peer is None:
+        _err(400, "bad_request", "peer must be 64 lowercase hex characters or an npub.")
+    nickname = _str(body, "nickname") or ""
+    if len(nickname.strip()) > MAX_NICKNAME:
+        _err(400, "bad_request", f"nickname up to {MAX_NICKNAME} characters.")
+    svc = service()
+    try:
+        if action == "accept":
+            svc.accept_request(peer, nickname)
+        elif action == "ignore":
+            svc.ignore_request(peer)
+        else:
+            svc.block_request(peer)
+    except ValueError as e:
+        _err(400, "bad_request", str(e))
+    return 200, {"ok": True, "threads": svc.list_dm_threads(), "requests": svc.list_requests(),
+                 "contacts": svc.list_contacts()}, dict(NO_STORE)
+
+
+def _card_get() -> tuple:
+    svc = service()
+    if not _unlocked(svc):
+        _err(503, "no_identity", "Create or unlock an identity to show your card.")
+    return 200, svc.my_card(), dict(NO_STORE)
+
+
+def _card_post(body: dict) -> tuple:
+    """The owner's contact card: reset it (old cards' hellos land in Requests), read a card, or add its owner."""
+    action = body.get("action")
+    if action not in ("reset", "read", "add"):
+        _err(400, "bad_request", "action must be reset, read or add.")
+    svc = service()
+    if action == "reset":
+        if not _unlocked(svc):
+            _err(503, "no_identity", "Create or unlock an identity to show your card.")
+        return 200, svc.reset_card(), dict(NO_STORE)
+    code = body.get("code")
+    if not isinstance(code, str) or not code.strip() or len(code) > 1000:
+        _err(400, "invalid_card", "Not a valid contact card.")
+    nickname = _str(body, "nickname") or ""
+    if len(nickname.strip()) > MAX_NICKNAME:
+        _err(400, "bad_request", f"nickname up to {MAX_NICKNAME} characters.")
+    hello = body.get("hello", True)
+    if not isinstance(hello, bool):
+        _err(400, "bad_request", "hello must be true or false.")
+    try:
+        if action == "read":
+            return 200, svc.read_card(code), dict(NO_STORE)
+        if hello and not _unlocked(svc):
+            _err(503, "no_identity", "Create or unlock an identity to say hello.")
+        res = svc.add_contact_card(code, nickname, hello=hello)
+    except ValueError as e:
+        if str(e) == "not a valid contact card":
+            _err(400, "invalid_card", "Not a valid contact card.")
+        _err(400, "bad_request", str(e))
+    hello_out = dict(res["hello"])
+    if "relays" in hello_out:
+        hello_out["relays"] = _relay_statuses(hello_out["relays"])[0]
+    return 200, {"ok": True, "contact": res["contact"], "hello": hello_out, "contacts": svc.list_contacts()}, \
+        dict(NO_STORE)
+
+
 def _rooms_route(body: dict) -> tuple:
     """The chat list: add, open, close, set notifications, leave, or show a private room's invite code."""
     action = body.get("action")
@@ -717,10 +806,11 @@ def _settings(body: dict) -> tuple:
 
 
 _GET = {"/api/chat/status": None, "/api/chat/feed": None, "/api/chat/dms": None, "/api/chat/contacts": None,
-        "/api/chat/mutes": None, "/api/chat/search": None, "/api/chat/export": None}
+        "/api/chat/mutes": None, "/api/chat/search": None, "/api/chat/export": None, "/api/chat/card": None}
 _POST = {"/api/chat/enable": _enable, "/api/chat/identity": _identity_route, "/api/chat/send": _send,
          "/api/chat/delete": _delete, "/api/chat/mute": _mute, "/api/chat/settings": _settings, "/api/chat/read": _read,
-         "/api/chat/contacts": _contacts_post, "/api/chat/rooms": _rooms_route}
+         "/api/chat/contacts": _contacts_post, "/api/chat/rooms": _rooms_route, "/api/chat/requests": _requests_route,
+         "/api/chat/card": _card_post}
 
 
 def _route(method: str, path: str, query: str, body: bytes | None) -> tuple:
@@ -745,6 +835,8 @@ def _route(method: str, path: str, query: str, body: bytes | None) -> tuple:
             return _search(q)
         if path == "/api/chat/export":
             return _export(q)
+        if path == "/api/chat/card":
+            return _card_get()
         return _dms()
     try:
         data = json.loads((body or b"{}").decode("utf-8") or "{}")

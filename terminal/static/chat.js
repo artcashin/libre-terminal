@@ -10,13 +10,19 @@ window.T = window.T || {};
   var NAME_NOTE = "Shown only to Libre Terminal users, inside your messages. Nothing is published as a profile.";
   var INVITE_NOTE = "Anyone holding this code can read and post in the room. Share it privately; to remove someone, create a new room.";
   var NOTIFY_OPTS = [["none", "None"], ["mentions", "Mentions"], ["all", "All"]];
+  var REQ_NOTE = "Messages from people who are not in your contacts wait here: no badge, no sound, and nothing is sent back until you accept. Links and cards stay inactive.";
+  var CARD_NOTE = "Your card holds your public key, your name and your inbox relays. Whoever adds it lands straight in your inbox with their hello. Reset it to send the hellos of cards you gave out before to Requests.";
+  var EDIT_NOTE = "Best effort: an edit or unsend changes the Libre Terminal copies that receive it; the first version may already have been read.";
+  var STRANGER_OPTS = [["requests", "Message requests (recommended)"], ["drop", "Drop them silently"], ["allow", "Let them straight in"]];
+  var HELLO_TEXT = "Hi! I added you as a contact from your contact card.";
   var MSG_KINDS = { 14: 1, 42: 1, 1059: 1 };
   var MAX_EVENTS = 3000, MAX_SHOWN = 300, PAGE = 200, MAX_PAGES = 15;
   var C = {
     status: null, open: false, tab: "list", roomId: "", peer: "", events: {}, order: [], profiles: {}, cursor: 0,
     polling: false, gen: 0, ctl: null, stateGen: 0, replyTo: "", publish: {}, dms: [], draft: "",
     mode: "", note: "", card: null, picking: false, dmDecryptFailed: 0, histCursor: {}, rowsSig: "", mutes: [], sect: {},
-    contacts: {}, contactDraft: null, mentions: {}, searchResults: null, searchQuery: "", searchKey: ""
+    contacts: {}, contactDraft: null, mentions: {}, searchResults: null, searchQuery: "", searchKey: "",
+    requests: [], reqView: false, editing: "", myCard: null, quick: "", cardPeek: null
   };
   var MAX_MENTION_ITEMS = 8, HANDLE_TAIL = "(?![A-Za-z0-9._-])";
   var IMPERSONATION_TIP = "Not a saved contact. The name this sender gives itself matches one of your saved contacts or your own name, but the key is different: it may be an impersonation.";
@@ -153,6 +159,7 @@ window.T = window.T || {};
   /** True when the chat an event belongs to is open here (events of closed chats are never kept or shown). */
   function chatOpenFor(ev) {
     if (ev.scope === "dm") return dmsOpen();
+    if (ev.scope === "dmreq") return dmsOpen() && C.reqView && C.peer === ev.peer;   // a request only while it is open
     if (ev.scope === "room") { var r = roomOf(ev.peer); return !!(r && r.open); }
     return false;
   }
@@ -160,8 +167,15 @@ window.T = window.T || {};
   function viewRoom() { return C.tab === "room" ? roomOf(C.roomId) : null; }
   function viewCanPost() {
     if (C.tab === "room") { var r = viewRoom(); return !!(r && r.open && !r.locked); }
-    if (C.tab === "dms") return !!C.peer && dmsOpen();
+    if (C.tab === "dms") return !!C.peer && dmsOpen() && !C.reqView;
     return false;
+  }
+  /** Saved contact whose key came from their own card (or their hello carrying your card's code). */
+  function verified(pk) { var c = C.contacts[pk]; return !!(c && (c.origin === "card" || c.origin === "hello")); }
+  function verifiedMark(pk) {
+    var c = C.contacts[pk], v = el("span", "chat-verified", "✓ card");
+    v.title = c && c.origin === "hello" ? "Added you from your contact card: the key is the one your card was given to" : "Added from their contact card: the key is the one they handed out";
+    return v;
   }
   function lockMark() {
     var l = el("span", "chat-lock", "🔒");
@@ -272,6 +286,7 @@ window.T = window.T || {};
         });
         return;
       }
+      if (ev.scope === "dmctl") { applyControl(ev); return; }
       if (!MSG_KINDS[ev.kind] && !ev.decrypt_failed) return;
       if (!chatOpenFor(ev)) return;
       if (!C.events[ev.id]) {
@@ -282,6 +297,14 @@ window.T = window.T || {};
     });
     if (C.order.length > MAX_EVENTS) C.order.splice(0, C.order.length - MAX_EVENTS).forEach(function (id) { delete C.events[id]; });
     return fresh;
+  }
+  /** An edit or unsend of a DM (the server already applied it to its row): only the author's own, same thread. */
+  function applyControl(ev) {
+    var t = (Array.isArray(ev.tags) ? ev.tags : []).filter(function (x) { return Array.isArray(x) && (x[0] === "lt-edit" || x[0] === "lt-unsend") && HEX64.test(String(x[1] || "")); })[0];
+    var tgt = t && C.events[t[1]];
+    if (!tgt || tgt.pubkey !== ev.pubkey || tgt.peer !== ev.peer || (tgt.scope !== "dm" && tgt.scope !== "dmreq") || tgt.deleted) return;
+    if (t[0] === "lt-unsend") { tgt.deleted = true; tgt.content = ""; tgt.tags = []; return; }
+    if ((+ev.created_at || 0) > (+tgt.edited_at || 0)) { tgt.content = String(ev.content || ""); tgt.edited_at = +ev.created_at || 0; }
   }
   /** Forget the stored events of one room (after "Leave and delete history"). */
   function dropRoomEvents(id) {
@@ -294,7 +317,7 @@ window.T = window.T || {};
   function shown() {
     var out = C.order.map(function (id) { return C.events[id]; }).filter(function (ev) {
       if (!ev) return false;
-      if (C.tab === "dms") return ev.scope === "dm" && ev.peer === C.peer;
+      if (C.tab === "dms") return ev.scope === (C.reqView ? "dmreq" : "dm") && ev.peer === C.peer;
       return C.tab === "room" && ev.scope === "room" && ev.peer === C.roomId;
     });
     out.sort(function (a, b) { return (a.created_at - b.created_at) || ((a.seq || 0) - (b.seq || 0)); });
@@ -337,7 +360,7 @@ window.T = window.T || {};
     var i = identity();
     if (!i) return "onboard";
     if (i.locked) return "locked";
-    return "main:" + C.tab + ":" + (C.tab === "dms" ? C.peer : C.tab === "room" ? C.roomId : "");
+    return "main:" + C.tab + ":" + (C.tab === "dms" ? C.peer + (C.reqView ? ":req" : "") : C.tab === "room" ? C.roomId : "");
   }
 
   function render(force) {
@@ -350,6 +373,7 @@ window.T = window.T || {};
       while (b.firstChild) b.removeChild(b.firstChild);
       refs.list = refs.compose = refs.input = refs.send = refs.composeNote = refs.replyBar = refs.cardBtn = refs.attach = null;
       refs.chatsTab = refs.mentionMenu = refs.search = refs.chats = refs.invite = refs.mutes = null;
+      refs.quick = refs.cardSlot = refs.peek = refs.reqList = null;
       refs.sectMeta = {};
       refs.chatsKind = "";
       C.rowsSig = "";
@@ -389,13 +413,17 @@ window.T = window.T || {};
     if (refs.cardBtn) refs.cardBtn.disabled = !okc;
     refs.compose.classList.toggle("off", !okc);
     refs.input.placeholder = !unlocked() ? "Create or unlock a key to post" : allDown() ? "Waiting for a relay…"
-      : C.tab === "dms" ? "Direct message (encrypted)" : r && r.locked ? "Unlock your key to use this room"
+      : C.tab === "dms" ? "Message " + nameOf(C.peer) + " (end-to-end encrypted)" : r && r.locked ? "Unlock your key to use this room"
+      : r && isGlobal(r) ? "Message the lobby (a short proof of work runs before each post)"
       : r ? "Message " + roomLabel(r) : "Open a chat to post";
     if (refs.replyBar) {
-      refs.replyBar.classList.toggle("hidden", !C.replyTo);
-      if (C.replyTo) {
+      refs.replyBar.classList.toggle("hidden", !C.replyTo && !C.editing);
+      refs.replyBar.classList.toggle("editing", !!C.editing);
+      if (C.editing) { refs.replyLabel.textContent = "Editing your message"; refs.replyLabel.title = EDIT_NOTE; }
+      else if (C.replyTo) {
         var ev = C.events[C.replyTo];
         refs.replyLabel.textContent = "Replying to " + (ev ? nameOf(ev.pubkey) : "a message");
+        refs.replyLabel.title = "";
       }
     }
   }
@@ -519,7 +547,7 @@ window.T = window.T || {};
   function renderMain(b) {
     var tabs = el("div", "chat-tabs");
     [["list", "Chats"], ["contacts", "Contacts"], ["settings", "Settings"]].forEach(function (t) {
-      var on = t[0] === "list" ? (C.tab === "list" || C.tab === "room" || C.tab === "dms") : C.tab === t[0];
+      var on = t[0] === "list" ? (C.tab === "list" || C.tab === "room" || C.tab === "dms" || C.tab === "requests") : C.tab === t[0];
       var x = btn(t[1], "chat-tab" + (on ? " on" : ""), function () { setTab(t[0]); });
       x.dataset.tab = t[0];
       if (t[0] === "list") refs.chatsTab = x;
@@ -530,14 +558,24 @@ window.T = window.T || {};
     if (C.tab === "contacts") return renderContacts(b);
     if (C.tab === "room" && !(viewRoom() && viewRoom().open)) { C.tab = "list"; C.roomId = ""; C.mode = modeKey(); }
     if (C.tab === "list") return renderChats(b);
+    if (C.tab === "requests") return renderRequests(b);
     if (C.tab === "dms" && !C.peer) return renderThreads(b);
     if (C.tab === "dms") {
       var bar = el("div", "chat-thread-bar");
-      bar.appendChild(btn("‹ Threads", "icon-btn chat-back", function () { C.peer = ""; clearSearchState(); render(); }));
+      bar.appendChild(btn("‹ " + (C.reqView ? "Requests" : "Chats"), "icon-btn chat-back", C.reqView ? openRequests : showList, C.reqView ? "Back to the message requests" : "Back to the chat list"));
       authorNodes(bar, C.peer, nameOf(C.peer), "chat-thread-name");
+      if (verified(C.peer)) bar.appendChild(verifiedMark(C.peer));
       var peer = C.peer;
-      bar.appendChild(btn(C.contacts[peer] ? "Edit contact" : "Save contact", "chat-act chat-thread-contact", function () { openContactForm(peer); }));
+      if (!C.reqView) bar.appendChild(btn(C.contacts[peer] ? "Edit contact" : "Save contact", "chat-act chat-thread-contact", function () { openContactForm(peer); }));
       b.appendChild(bar);
+      if (C.reqView) {
+        requestBanner(b, peer);
+        refs.list = el("div", "chat-list chat-request-list");
+        refs.list.setAttribute("role", "log");
+        b.appendChild(refs.list);
+        noteLine(b);
+        return;
+      }
     } else roomBar(b);
     toolbar(b);
     refs.list = el("div", "chat-list");
@@ -550,17 +588,131 @@ window.T = window.T || {};
   // ---------------------------------------------------------------- chat list view
   function renderChats(b) {
     var v = el("div", "chat-view chat-chats");
+    quickBox(v);
     refs.chats = el("div", "chat-rows chat-switch");
     refs.chats.setAttribute("role", "list");
     refs.chatsKind = "switch";
     v.appendChild(refs.chats);
     var more = el("div", "muted small chat-manage-hint");
-    more.appendChild(document.createTextNode("Add rooms, open or close chats and set notifications in "));
+    more.appendChild(document.createTextNode("Share your card from Contacts. Add rooms, open or close chats and set notifications in "));
     more.appendChild(btn("Settings", "chat-inline-link chat-to-settings", function () { setTab("settings"); }));
     more.appendChild(document.createTextNode("."));
     v.appendChild(more);
     noteLine(v);
     b.appendChild(v);
+    loadThreads();
+  }
+  /** The quick box: type a name to filter, Enter opens the first match; paste a contact card, an npub, a room invite or
+      #room-name and Enter does the right thing. */
+  function quickBox(v) {
+    var f = el("form", "chat-form chat-quick-form");
+    var qi = stopKeys(input("text", "Message someone… name, npub, contact card, room code or #room", "chat-quick"));
+    qi.maxLength = 1000; qi.value = C.quick || "";
+    qi.setAttribute("aria-label", "Find or start a chat");
+    qi.addEventListener("input", function () { C.quick = qi.value; C.rowsSig = ""; renderChatRows(); });
+    f.appendChild(qi);
+    var go = btn("Go", "btn chat-quick-go");
+    go.type = "submit";
+    f.appendChild(go);
+    f.addEventListener("submit", function (e) { e.preventDefault(); quickGo(qi.value.trim()); });
+    refs.quick = qi;
+    v.appendChild(f);
+    refs.peek = el("div", "chat-card-peek-slot");
+    v.appendChild(refs.peek);
+    if (C.cardPeek) paintPeek(refs.peek, C.cardPeek);
+  }
+  function clearQuick() { C.quick = ""; if (refs.quick) refs.quick.value = ""; C.rowsSig = ""; }
+  function matches(text) { var f = norm(C.quick); return !f || /^(ltcontact1|ltroom1|npub1)/.test(f) || norm(text).indexOf(f.replace(/^#/, "")) >= 0; }
+  function quickGo(s) {
+    s = String(s || "").trim();
+    if (!s) return;
+    if (/^ltcontact1/i.test(s)) return peekCard(s, refs.peek);
+    if (/^ltroom1/i.test(s)) {
+      clearQuick();
+      return api("POST", "/api/chat/rooms", { action: "join_invite", code: s }).then(function (j) {
+        applyRooms(j);
+        if (j && j.room && HEX64.test(String(j.room.id || ""))) enterRoom(j.room.id, true);
+        say("Joined " + roomLabel(j && j.room) + ".");
+      }).catch(function (err) { say(errText(err, "Could not join with this invite code."), true); });
+    }
+    var hex = peerHex(s);
+    if (hex) { clearQuick(); return openThread(hex); }
+    if (/^#\S/.test(s)) {
+      clearQuick();
+      return api("POST", "/api/chat/rooms", { action: "join_name", name: s.slice(1) }).then(function (j) {
+        applyRooms(j);
+        if (j && j.room && HEX64.test(String(j.room.id || ""))) enterRoom(j.room.id, true);
+      }).catch(function (err) { say(errText(err, "Could not join this room."), true); });
+    }
+    var first = refs.chats && refs.chats.querySelector(".chat-row:not(.hidden) .chat-row-name");
+    if (first) { clearQuick(); first.click(); return; }
+    say("No chat matches. Paste a contact card or an npub to start a conversation.", true);
+  }
+  /** People: DM threads newest first, then saved contacts without a thread (A-Z). */
+  function people() {
+    var seen = {}, out = [];
+    (Array.isArray(C.dms) ? C.dms : []).forEach(function (t) {
+      if (!t || !HEX64.test(String(t.peer || "")) || seen[t.peer]) return;
+      seen[t.peer] = 1;
+      if (t.name) C.profiles[t.peer] = C.profiles[t.peer] || { name: t.name };
+      out.push({ peer: t.peer, ts: +t.last_ts || 0, unread: +t.unread || 0, preview: String(t.preview || "").slice(0, 120), mine: !!t.last_mine });
+    });
+    Object.keys(C.contacts).sort(function (a, x) { return norm(C.contacts[a].nickname) < norm(C.contacts[x].nickname) ? -1 : 1; }).forEach(function (pk) {
+      if (!seen[pk]) out.push({ peer: pk, ts: 0, unread: 0, preview: "", mine: false });
+    });
+    return out;
+  }
+  function personRow(p) {
+    var row = el("div", "chat-row chat-person" + (p.unread ? " unread" : ""));
+    row.setAttribute("role", "listitem");
+    row.dataset.peer = p.peer;
+    var top = el("div", "chat-row-top");
+    var name = btn("", "chat-row-name", function () { openThread(p.peer); }, "Open the conversation");
+    authorNodes(name, p.peer, nameOf(p.peer), "chat-row-label");
+    if (verified(p.peer)) name.appendChild(verifiedMark(p.peer));
+    top.appendChild(name);
+    if (p.ts) top.appendChild(el("span", "chat-row-time muted small", when(p.ts)));
+    if (p.unread > 0) {
+      var ub = el("span", "chat-badge chat-row-unread", p.unread > 99 ? "99+" : String(p.unread));
+      ub.title = p.unread + " unread";
+      top.appendChild(ub);
+    }
+    row.appendChild(top);
+    row.appendChild(el("div", "chat-row-preview muted small", p.preview ? (p.mine ? "You: " : "") + p.preview : C.contacts[p.peer] ? "No messages yet" : ""));
+    return row;
+  }
+  function paintSwitch(list, rs, st) {
+    var ppl = people().filter(function (p) { return matches(nameOf(p.peer)) || matches(profileName(p.peer)); });
+    list.appendChild(el("div", "chat-group", "People"));
+    if (!dmsOpen()) {
+      var off = el("div", "chat-row chat-person closed");
+      off.dataset.chat = "dms";
+      var t = el("div", "chat-row-top");
+      t.appendChild(el("span", "chat-row-label muted", "Direct messages are closed"));
+      t.appendChild(btn("Open", "btn chat-dms-open", function () { setDmsOpen(true); }, "Receive and send direct messages again"));
+      off.appendChild(t);
+      list.appendChild(off);
+    } else {
+      ppl.forEach(function (p) { list.appendChild(personRow(p)); });
+      if (!ppl.length) list.appendChild(el("div", "chat-empty muted small", C.quick ? "No one matches." : "No conversations yet. Paste a contact card or an npub above, or hand out your card from Contacts."));
+      var nreq = Math.max(0, +st.requests || 0);
+      if (nreq) {
+        var rq = btn("", "chat-row chat-requests-row", openRequests, "Messages from people who are not in your contacts");
+        rq.appendChild(el("span", "chat-row-label", "Message requests"));
+        rq.appendChild(el("span", "chat-requests-count muted", String(nreq)));
+        list.appendChild(rq);
+      }
+    }
+    list.appendChild(el("div", "chat-group", "Rooms"));
+    rs.forEach(function (r) {
+      var row = chatRow({
+        key: r.id, label: roomLabel(r), tag: isGlobal(r) ? "lobby" : r.kind === "private" ? "private" : "named room",
+        room: r, open: !!r.open, locked: !!r.locked, unread: +r.unread || 0, mentions: +r.mentions || 0,
+        enter: function () { enterRoom(r.id, true); }
+      });
+      if (!matches(roomLabel(r))) row.classList.add("hidden");
+      list.appendChild(row);
+    });
   }
   /** Settings section: the owner's local mutes (users, hidden messages, words), each with Unmute; add a muted word. */
   function mutedSection(v) {
@@ -681,10 +833,12 @@ window.T = window.T || {};
     var st = C.status || {}, rs = rooms();
     var dmUnread = st.unread ? Math.max(0, +st.unread.dm || 0) : 0;
     var kind = refs.chatsKind === "manage" ? "manage" : "switch";
-    var sig = JSON.stringify([kind, rs, dmsOpen(), notifyValue(st.dms_notify_closed), dmUnread]);
+    var sig = JSON.stringify(kind === "switch" ? [kind, rs, dmsOpen(), dmUnread, C.dms, C.contacts, +st.requests || 0, C.quick]
+      : [kind, rs, dmsOpen(), notifyValue(st.dms_notify_closed), dmUnread]);
     if (sig === C.rowsSig) return;
     C.rowsSig = sig;
     while (list.firstChild) list.removeChild(list.firstChild);
+    if (kind === "switch") return paintSwitch(list, rs, st);
     var make = kind === "manage" ? manageRow : chatRow;
     rs.forEach(function (r) {
       list.appendChild(make({
@@ -893,7 +1047,10 @@ window.T = window.T || {};
     var rb = el("div", "chat-replybar hidden");
     refs.replyLabel = el("span", "", "");
     rb.appendChild(refs.replyLabel);
-    rb.appendChild(btn("×", "icon-btn", function () { C.replyTo = ""; updateCompose(); }, "Cancel reply"));
+    rb.appendChild(btn("×", "icon-btn", function () {
+      if (C.editing) { C.editing = ""; C.draft = ""; if (refs.input) refs.input.value = ""; }
+      C.replyTo = ""; updateCompose();
+    }, "Cancel"));
     c.appendChild(rb);
     var menu = el("div", "chat-mention-menu hidden");
     menu.setAttribute("role", "listbox");
@@ -1021,7 +1178,8 @@ window.T = window.T || {};
       if (c && /^[0-9a-f]{64}$/.test(String(c.pubkey || "")) && typeof c.nickname === "string" && c.nickname) {
         next[c.pubkey] = {
           pubkey: c.pubkey, npub: String(c.npub || ""), nickname: c.nickname.slice(0, 64), note: String(c.note || "").slice(0, 256),
-          profile_name: String(c.profile_name || "").slice(0, 64), updated_at: +c.updated_at || 0
+          profile_name: String(c.profile_name || "").slice(0, 64), updated_at: +c.updated_at || 0,
+          origin: /^(card|hello|accepted)$/.test(String(c.origin || "")) ? c.origin : ""
         };
       }
     });
@@ -1063,12 +1221,133 @@ window.T = window.T || {};
       return j;
     }).catch(function (err) { say(errText(err, "Could not remove the contact."), true); return null; });
   }
+  // ---------------------------------------------------------------- contact cards (shown on demand, never kept)
+  /** QR rows ("0"/"1") -> an inline SVG (no image, no remote request), with the 4-module quiet zone. */
+  function qrSvg(rows) {
+    var NS = "http://www.w3.org/2000/svg";
+    if (!Array.isArray(rows) || !rows.length || rows.length > 177) return null;
+    var n = rows.length, size = n + 8, d = [];
+    for (var y = 0; y < n; y++) {
+      var r = String(rows[y]);
+      if (r.length !== n || !/^[01]+$/.test(r)) return null;
+      for (var x = 0; x < n; x++) if (r.charAt(x) === "1") d.push("M" + (x + 4) + " " + (y + 4) + "h1v1h-1z");
+    }
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + size + " " + size);
+    svg.setAttribute("class", "chat-qr");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "QR code of your contact card");
+    svg.setAttribute("shape-rendering", "crispEdges");
+    var bg = document.createElementNS(NS, "rect");
+    bg.setAttribute("width", String(size)); bg.setAttribute("height", String(size)); bg.setAttribute("fill", "#fff");
+    svg.appendChild(bg);
+    var path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d.join("")); path.setAttribute("fill", "#000");
+    svg.appendChild(path);
+    return svg;
+  }
+  function hideCard() { C.myCard = null; paintCard(); }     // back to the "Show my card" button
+  function paintCard() {
+    var slot = refs.cardSlot, cd = C.myCard;
+    if (!slot) return;
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+    if (!cd || typeof cd.code !== "string" || !/^ltcontact1/.test(cd.code)) {
+      slot.appendChild(btn("Show my card", "btn primary chat-card-show", function () { showCard(); }, "Your contact card: a QR code and a link to hand out"));
+      return;
+    }
+    var box = el("div", "chat-card");
+    var svg = qrSvg(cd.qr);
+    if (svg) box.appendChild(svg);
+    var side = el("div", "chat-card-side");
+    side.appendChild(el("div", "chat-card-name", String(cd.name || "") || "(no display name set)"));
+    var code = el("textarea", "chat-card-code");
+    code.readOnly = true; code.rows = 3; code.value = cd.code;
+    side.appendChild(code);
+    var acts = el("div", "chat-contact-btns");
+    acts.appendChild(btn("Copy", "btn chat-card-copy", function () {
+      copyText(cd.code).then(function (okc) { if (!okc) { code.focus(); code.select(); } say(okc ? "Card copied." : "Select and copy the card."); });
+    }));
+    acts.appendChild(btn("Reset card", "btn chat-card-reset", function () {
+      if (!window.confirm("Reset your card? Cards you handed out still add you, but their hellos will land in your Requests.")) return;
+      api("POST", "/api/chat/card", { action: "reset" }).then(function (j) { C.myCard = j; paintCard(); say("New card ready."); })
+        .catch(function (err) { say(errText(err, "Could not reset the card."), true); });
+    }, "Make a new card"));
+    acts.appendChild(btn("Hide", "btn chat-card-hide", function () { hideCard(); }));
+    side.appendChild(acts);
+    box.appendChild(side);
+    slot.appendChild(box);
+    slot.appendChild(el("div", "muted small chat-card-note", CARD_NOTE));
+  }
+  function showCard() {
+    return api("GET", "/api/chat/card", undefined, { cache: "no-store" }).then(function (j) {
+      if (!C.open || C.tab !== "contacts") return null;
+      C.myCard = j && typeof j === "object" ? j : null;
+      paintCard();
+      return j;
+    }).catch(function (err) { say(errText(err, "Could not show your card."), true); return null; });
+  }
+  /** Read a pasted card (nothing is added yet) and show who it is, with a nickname and the hello choice. */
+  function peekCard(code, slot) {
+    return api("POST", "/api/chat/card", { action: "read", code: code }).then(function (j) {
+      if (!j || !HEX64.test(String(j.pubkey || ""))) return null;
+      if (j.is_me) { say("That is your own card.", true); return null; }
+      if (j.is_contact) { clearQuick(); C.cardPeek = null; say(""); openThread(j.pubkey); return null; }
+      C.cardPeek = { code: code, info: j };
+      if (slot) paintPeek(slot, C.cardPeek);
+      return j;
+    }).catch(function (err) { say(errText(err, "This is not a valid contact card."), true); return null; });
+  }
+  function paintPeek(slot, pk) {
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+    var info = pk.info, f = el("form", "chat-form chat-card-peek");
+    f.appendChild(el("div", "chat-label", "Add from a contact card"));
+    var who = el("div", "chat-card-who");
+    who.appendChild(el("span", "chat-card-name", String(info.name || "") || "(no name on the card)"));
+    var key = el("span", "chat-npub small", String(info.npub || "").slice(0, 24) + "…");
+    key.title = info.pubkey;
+    who.appendChild(key);
+    f.appendChild(who);
+    var nk = stopKeys(input("text", "Nickname", "chat-card-nick")); nk.maxLength = 64; nk.value = String(info.name || "").slice(0, 64);
+    f.appendChild(nk);
+    var hl = el("label", "chat-check chat-card-hello");
+    var cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = true;
+    hl.appendChild(cb);
+    hl.appendChild(document.createTextNode(info.has_intro ? " Say hello: you land straight in their inbox" : " Say hello (this card has no intro code: your hello reaches their Requests)"));
+    f.appendChild(hl);
+    var row = el("div", "chat-contact-btns");
+    var add = btn("Add and message", "btn primary chat-card-add");
+    add.type = "submit";
+    row.appendChild(add);
+    row.appendChild(btn("Cancel", "btn chat-card-cancel", function () { C.cardPeek = null; while (slot.firstChild) slot.removeChild(slot.firstChild); }));
+    f.appendChild(row);
+    f.addEventListener("submit", function (e) {
+      e.preventDefault();
+      add.disabled = true;
+      api("POST", "/api/chat/card", { action: "add", code: pk.code, nickname: nk.value.trim(), hello: !!cb.checked }).then(function (j) {
+        C.cardPeek = null;
+        clearQuick();
+        setContacts(j && j.contacts);
+        var h = (j && j.hello) || {};
+        loadThreads();
+        openThread(info.pubkey);
+        say(h.sent ? "Contact added; hello sent." : cb.checked ? "Contact added; the hello was not sent (" + String(h.error || "offline").slice(0, 80) + ")." : "Contact added.", !h.sent && cb.checked);
+      }).catch(function (err) { add.disabled = false; say(errText(err, "Could not add this card."), true); });
+    });
+    slot.appendChild(f);
+  }
+
   function renderContacts(b) {
     var v = el("div", "chat-view chat-contacts");
+    var mine = el("div", "chat-form chat-my-card");
+    mine.appendChild(el("div", "chat-label", "Your contact card"));
+    refs.cardSlot = el("div", "chat-card-slot");
+    mine.appendChild(refs.cardSlot);
+    v.appendChild(mine);
+    paintCard();
     var d = C.contactDraft || { pubkey: "", nickname: "", note: "" };
     var f = el("form", "chat-form chat-contact-form");
     f.appendChild(el("div", "chat-label", d.pubkey && C.contacts[d.pubkey] ? "Edit contact" : "Add a contact"));
-    var pk = input("text", "npub1… or 64-hex public key", "chat-contact-key"); pk.value = d.pubkey || "";
+    var pk = input("text", "Contact card (ltcontact1…), npub1… or 64-hex key", "chat-contact-key"); pk.value = d.pubkey || ""; pk.maxLength = 1000;
     var nk = input("text", "Nickname", "chat-contact-nick"); nk.maxLength = 64; nk.value = String(d.nickname || "").slice(0, 64);
     var nt = input("text", "Note (optional)", "chat-contact-note"); nt.maxLength = 256; nt.value = String(d.note || "");
     [pk, nk, nt].forEach(function (x) { x.addEventListener("keydown", function (e) { e.stopPropagation(); }); f.appendChild(x); });
@@ -1079,8 +1358,10 @@ window.T = window.T || {};
     row.appendChild(save);
     if (C.contactDraft) row.appendChild(btn("Cancel", "btn", function () { C.contactDraft = null; say(""); render(true); }));
     f.appendChild(row);
+    var peekSlot = el("div", "chat-card-peek-slot");
     f.addEventListener("submit", function (e) {
       e.preventDefault();
+      if (/^ltcontact1/i.test(pk.value.trim())) { peekCard(pk.value.trim(), peekSlot); return; }
       var hex = peerHex(pk.value);
       if (!hex) { say("Not a valid npub or 64-character hex key.", true); return; }
       var name = nk.value.trim();
@@ -1088,6 +1369,7 @@ window.T = window.T || {};
       saveContact(hex, name, nt.value.trim());
     });
     v.appendChild(f);
+    v.appendChild(peekSlot);
     noteLine(v);
     var list = el("div", "chat-contacts-list");
     var all = Object.keys(C.contacts).map(function (k) { return C.contacts[k]; })
@@ -1103,13 +1385,15 @@ window.T = window.T || {};
         pn.title = "The name this key publishes (not verified)";
         line.appendChild(pn);
       }
+      if (verified(c.pubkey)) line.appendChild(verifiedMark(c.pubkey));
+      else if (c.origin === "accepted") line.appendChild(el("span", "chat-contact-origin muted small", "accepted request"));
       r.appendChild(line);
       var key = el("div", "chat-npub small", c.npub ? c.npub.slice(0, 24) + "…" : shortKey(c.pubkey));
       key.title = c.pubkey;
       r.appendChild(key);
       if (c.note) r.appendChild(el("div", "chat-contact-notes muted small", c.note));
       var acts = el("div", "chat-contact-btns");
-      acts.appendChild(btn("DM", "btn chat-contact-dm", function () { openThread(c.pubkey); }, "Open a direct message thread"));
+      acts.appendChild(btn("Message", "btn chat-contact-dm", function () { openThread(c.pubkey); }, "Open the conversation"));
       acts.appendChild(btn("Edit", "btn chat-contact-edit", function () { C.contactDraft = { pubkey: c.pubkey, nickname: c.nickname, note: c.note }; say(""); render(true); }));
       acts.appendChild(btn("Remove", "btn chat-contact-remove", function () { removeContact(c.pubkey); }));
       r.appendChild(acts);
@@ -1345,9 +1629,110 @@ window.T = window.T || {};
     loadThreads();
   }
 
+  // ---------------------------------------------------------------- message requests (no badge, no notification)
+  function renderRequests(b) {
+    var bar = el("div", "chat-thread-bar chat-requests-bar");
+    bar.appendChild(btn("‹ Chats", "icon-btn chat-back", showList, "Back to the chat list"));
+    bar.appendChild(el("span", "chat-thread-name", "Message requests"));
+    b.appendChild(bar);
+    var v = el("div", "chat-view chat-requests");
+    v.appendChild(el("p", "muted small chat-req-note", REQ_NOTE));
+    noteLine(v);
+    refs.reqList = el("div", "chat-req-list");
+    refs.reqList.setAttribute("role", "list");
+    v.appendChild(refs.reqList);
+    b.appendChild(v);
+    paintRequests();
+    loadThreads();
+  }
+  function paintRequests() {
+    var list = refs.reqList;
+    if (!list) return;
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var rq = Array.isArray(C.requests) ? C.requests : [];
+    if (!rq.length) { list.appendChild(el("div", "chat-empty muted", "No message requests.")); return; }
+    rq.forEach(function (q) {
+      if (!q || !HEX64.test(String(q.peer || ""))) return;
+      if (q.name) C.profiles[q.peer] = C.profiles[q.peer] || { name: q.name };
+      var row = el("div", "chat-request");
+      row.setAttribute("role", "listitem");
+      row.dataset.peer = q.peer;
+      var top = el("div", "chat-row-top");
+      var name = btn("", "chat-row-name", function () { openRequest(q.peer); }, "Read this request (nothing is sent back)");
+      authorNodes(name, q.peer, nameOf(q.peer), "chat-row-label");
+      top.appendChild(name);
+      top.appendChild(el("span", "chat-row-time muted small", when(q.last_ts) + (+q.count > 1 ? " · " + (+q.count) + " messages" : "")));
+      row.appendChild(top);
+      row.appendChild(el("div", "chat-row-preview muted small", String(q.preview || "").slice(0, 120)));
+      row.appendChild(requestActs(q.peer));
+      list.appendChild(row);
+    });
+  }
+  function requestActs(peer) {
+    var acts = el("div", "chat-contact-btns chat-req-acts");
+    acts.appendChild(btn("Accept", "btn primary chat-req-accept", function () { requestAction(peer, "accept"); }, "Add as a contact and move the conversation to your inbox"));
+    acts.appendChild(btn("Ignore", "btn chat-req-ignore", function () { requestAction(peer, "ignore"); }, "Forget this request; a newer message starts a new one"));
+    acts.appendChild(btn("Block", "btn danger chat-req-block", function () { requestAction(peer, "block"); }, "Mute this sender on this computer and forget the request"));
+    return acts;
+  }
+  function requestBanner(b, peer) {
+    var ban = el("div", "chat-req-banner");
+    ban.appendChild(el("div", "small", "Message request · not in your contacts. Accept to reply; links and cards stay inactive until then."));
+    ban.appendChild(requestActs(peer));
+    b.appendChild(ban);
+  }
+  function requestAction(peer, action) {
+    if (action === "block" && !window.confirm("Block this sender? Their messages are dropped on this computer (you can unmute them in Settings).")) return Promise.resolve(null);
+    return api("POST", "/api/chat/requests", { action: action, peer: peer }).then(function (j) {
+      if (j && Array.isArray(j.threads)) C.dms = j.threads;
+      if (j && Array.isArray(j.requests)) C.requests = j.requests;
+      if (j) setContacts(j.contacts);
+      if (C.status) C.status.requests = C.requests.length;
+      C.order = C.order.filter(function (id) { var x = C.events[id], drop = x && x.scope === "dmreq" && x.peer === peer; if (drop) delete C.events[id]; return !drop; });
+      C.reqView = false;
+      delete C.histCursor["dmreq:" + peer];
+      if (action === "accept") { delete C.histCursor["dm:" + peer]; openThread(peer); say("Accepted: " + nameOf(peer) + " is now a contact."); }
+      else { if (C.requests.length) openRequests(); else showList(); say(action === "block" ? "Blocked." : "Ignored."); }
+      refreshStatus();
+      return j;
+    }).catch(function (err) { say(errText(err, "Could not update this request."), true); return null; });
+  }
+  function openRequests() {
+    clearSearchState();
+    C.tab = "requests"; C.roomId = ""; C.peer = ""; C.reqView = false; C.replyTo = ""; C.editing = ""; C.note = "";
+    render();
+    return true;
+  }
+  function openRequest(peer) {
+    if (!HEX64.test(String(peer || "")) || !dmsOpen()) return false;
+    clearSearchState();
+    C.tab = "dms"; C.roomId = ""; C.peer = peer; C.reqView = true; C.replyTo = ""; C.editing = ""; C.note = "";
+    render();
+    loadHistory("dmreq", peer);
+    return true;
+  }
+  function strangersSection(v) {
+    var m = el("div", "chat-form chat-strangers-form");
+    m.appendChild(el("div", "chat-label", "Messages from people not in your contacts"));
+    var sel = el("select", "chat-strangers");
+    sel.setAttribute("aria-label", "Messages from people not in your contacts");
+    STRANGER_OPTS.forEach(function (o) { var op = el("option", "", o[1]); op.value = o[0]; sel.appendChild(op); });
+    sel.value = (C.status && /^(requests|drop|allow)$/.test(String(C.status.dm_strangers))) ? C.status.dm_strangers : "requests";
+    stopKeys(sel);
+    sel.addEventListener("change", function () {
+      sel.disabled = true;
+      api("POST", "/api/chat/settings", { dm_strangers: sel.value }).then(function (s) { say("Saved."); applyState(s); })
+        .catch(function (err) { say(errText(err, "Could not save this setting."), true); render(true); });
+    });
+    m.appendChild(sel);
+    m.appendChild(el("div", "muted small", "Contacts, people you have written to and hellos from your current card always reach your inbox. Everything stays on this computer: senders cannot tell which you chose."));
+    v.appendChild(m);
+  }
+
   function renderSettings(b) {
     var v = el("div", "chat-view chat-settings");
     manageChats(section(v, "chats", "Chats", true));
+    strangersSection(section(v, "strangers", "Message requests", false));
     var add = section(v, "add", "Add a room", false);
     add.appendChild(el("p", "muted small chat-room-note", ROOM_NOTE));
     addRoomForms(add);
@@ -1454,21 +1839,31 @@ window.T = window.T || {};
       head.appendChild(who);
     } else authorNodes(head, ev.pubkey, nameOf(ev.pubkey), "chat-author");
     head.appendChild(el("span", "chat-time", when(ev.created_at)));
+    if (+ev.edited_at && !ev.deleted) { var ed = el("span", "chat-edited muted small", "edited"); ed.title = EDIT_NOTE; head.appendChild(ed); }
     row.appendChild(head);
     if (ev.reply_to) {
       var parent = C.events[ev.reply_to];
       row.appendChild(el("div", "chat-replyref muted small", "↪ " + (parent ? nameOf(parent.pubkey) + ": " + String(parent.content || "").slice(0, 80) : "reply")));
     }
-    if (ev.deleted) { row.appendChild(el("div", "chat-text muted chat-gone", "Message deleted")); return row; }
+    if (ev.deleted) { row.appendChild(el("div", "chat-text muted chat-gone", ev.scope === "room" ? "Message deleted" : "Message unsent")); return row; }
     if (isDecryptFailed(ev)) { row.appendChild(el("div", "chat-text muted chat-gone", "Unable to decrypt message")); return row; }
     var body = el("div", "chat-text");
+    if (ev.scope === "dmreq") {                         // a request: plain text only (no link, ticker or card)
+      body.appendChild(document.createTextNode(String(ev.content || "")));
+      row.appendChild(body);
+      return row;
+    }
     body.appendChild(formatMessageNodes(ev.content));
     row.appendChild(body);
     (Array.isArray(ev.tags) ? ev.tags : []).filter(function (t) { return Array.isArray(t) && t[0] === "lt-card"; })
       .slice(0, MAX_CARDS).forEach(function (t) { row.appendChild(cardNode(t, ev)); });
     if (C.publish[ev.id]) row.appendChild(rejectionBadges(C.publish[ev.id]));
     var acts = el("div", "chat-actions");
-    acts.appendChild(btn("Reply", "chat-act", function () { C.replyTo = ev.id; updateCompose(); if (refs.input) refs.input.focus(); }));
+    acts.appendChild(btn("Reply", "chat-act", function () { C.replyTo = ev.id; C.editing = ""; updateCompose(); if (refs.input) refs.input.focus(); }));
+    if (ev.scope === "dm" && mine && ev.content !== HELLO_TEXT) {
+      acts.appendChild(btn("Edit", "chat-act chat-act-edit", function () { startEdit(ev); }, "Change this message. " + EDIT_NOTE));
+      acts.appendChild(btn("Unsend", "chat-act chat-act-unsend", function () { unsend(ev); }, "Take this message back. " + EDIT_NOTE));
+    }
     if (ev.scope === "room") {
       if (mine) acts.appendChild(btn("Delete", "chat-act", function () { del(ev); }, "Ask relays to delete it (they may keep it)"));
       else {
@@ -1500,7 +1895,7 @@ window.T = window.T || {};
       return;
     }
     var evs = shown();
-    if (!evs.length) list.appendChild(el("div", "chat-empty muted", C.tab === "dms" ? "No messages in this thread yet." : "No messages yet. Say hello."));
+    if (!evs.length) list.appendChild(el("div", "chat-empty muted", C.tab === "dms" ? (C.reqView ? "Loading the request…" : "No messages in this thread yet.") : "No messages yet. Say hello."));
     evs.forEach(function (ev) { list.appendChild(messageRow(ev)); });
     if (atBottom || !list.dataset.seen) { list.scrollTop = list.scrollHeight; list.dataset.seen = "1"; }
   }
@@ -1518,6 +1913,20 @@ window.T = window.T || {};
     var body = { scope: v.scope, content: content };
     if (v.scope === "dm") body.peer = v.peer;
     else body.room_id = v.room_id;
+    var editing = v.scope === "dm" && C.editing && C.events[C.editing] ? C.editing : "";
+    if (editing) {
+      body.edit = editing;
+      if (refs.send) refs.send.disabled = true;
+      return api("POST", "/api/chat/send", body).then(function (j) {
+        var tgt = C.events[editing];
+        if (tgt) { tgt.content = content; tgt.edited_at = Math.floor(Date.now() / 1000); }
+        C.editing = ""; C.draft = "";
+        if (refs.input && text == null) refs.input.value = "";
+        say("Edited. " + EDIT_NOTE);
+        render();
+        return j;
+      }).catch(function (err) { say(errText(err, "Could not edit the message."), true); updateCompose(); return null; });
+    }
     if (C.replyTo) body.reply_to = C.replyTo;
     var card = C.card;
     if (card) body.card = card.ticker ? { dashboard_id: card.dashboard_id, card_id: card.card_id, ticker: card.ticker } : { dashboard_id: card.dashboard_id, card_id: card.card_id };
@@ -1553,6 +1962,22 @@ window.T = window.T || {};
       say("");
       render();
     }).catch(function (err) { say(errText(err, "Could not send the message."), true); });
+  }
+  function startEdit(ev) {
+    if (!ev || ev.scope !== "dm" || ev.deleted) return;
+    C.editing = ev.id; C.replyTo = ""; C.draft = String(ev.content || "");
+    if (refs.input) { refs.input.value = C.draft; refs.input.focus(); }
+    updateCompose();
+  }
+  function unsend(ev) {
+    if (!window.confirm("Unsend this message? " + EDIT_NOTE)) return Promise.resolve(null);
+    return api("POST", "/api/chat/delete", { id: ev.id }).then(function (j) {
+      ev.deleted = true; ev.content = ""; ev.tags = [];
+      if (C.editing === ev.id) { C.editing = ""; C.draft = ""; if (refs.input) refs.input.value = ""; }
+      say("Unsent. " + EDIT_NOTE);
+      render();
+      return j;
+    }).catch(function (err) { say(errText(err, "Could not unsend the message."), true); return null; });
   }
   function del(ev) {
     if (!window.confirm("Ask relays to delete this message? Copies may remain on relays and other clients.")) return;
@@ -1595,12 +2020,13 @@ window.T = window.T || {};
     var key = scope + ":" + id, pages = 0;
     function still() {
       if (!enabled()) return false;
+      if (scope === "dmreq") return dmsOpen() && C.reqView && C.peer === id;
       return scope === "room" ? !!(roomOf(id) && roomOf(id).open) : dmsOpen();
     }
     function step() {
       if (!still()) return Promise.resolve(null);
       var cur = C.histCursor[key] || 0;
-      var url = "/api/chat/feed?" + (scope === "room" ? "scope=room&room_id=" + id : "scope=dm&peer=" + id) + "&cursor=" + cur + "&wait=0&limit=" + PAGE;
+      var url = "/api/chat/feed?" + (scope === "room" ? "scope=room&room_id=" + id : "scope=" + scope + "&peer=" + id) + "&cursor=" + cur + "&wait=0&limit=" + PAGE;
       return api("GET", url).then(function (j) {
         if (!j || typeof j !== "object" || !still()) return null;
         var evs = Array.isArray(j.events) ? j.events : [];
@@ -1615,7 +2041,7 @@ window.T = window.T || {};
   }
   function showList() {
     clearSearchState();
-    C.tab = "list"; C.roomId = ""; C.peer = ""; C.replyTo = ""; C.note = ""; C.contactDraft = null;
+    C.tab = "list"; C.roomId = ""; C.peer = ""; C.replyTo = ""; C.editing = ""; C.reqView = false; C.note = ""; C.contactDraft = null;
     render();
   }
   function enterRoom(id, openIfClosed) {
@@ -1628,7 +2054,7 @@ window.T = window.T || {};
     }
     clearSearchState();
     if (C.roomId !== id) C.replyTo = "";
-    C.tab = "room"; C.roomId = id; C.peer = ""; C.note = ""; C.contactDraft = null;
+    C.tab = "room"; C.roomId = id; C.peer = ""; C.reqView = false; C.editing = ""; C.note = ""; C.contactDraft = null;
     render();
     loadHistory("room", id);
     markRead();
@@ -1641,16 +2067,18 @@ window.T = window.T || {};
       return true;
     }
     clearSearchState();
-    C.tab = "dms"; C.roomId = ""; C.peer = ""; C.note = ""; C.contactDraft = null;
+    C.tab = "list"; C.roomId = ""; C.peer = ""; C.reqView = false; C.editing = ""; C.note = ""; C.contactDraft = null;
     render();
     return true;
   }
   function setTab(t) {
     if (t === "room") return enterRoom(C.roomId || (rooms().filter(function (r) { return r.open; })[0] || {}).id);
     if (t === "dms") return openDms();
+    if (t === "requests") return openRequests();
     if (t !== "contacts" && t !== "settings") t = "list";
     if (t !== C.tab) clearSearchState();
-    C.tab = t; C.roomId = ""; C.peer = "";
+    if (t !== "contacts") hideCard();
+    C.tab = t; C.roomId = ""; C.peer = ""; C.reqView = false; C.editing = "";
     if (t !== "contacts") C.contactDraft = null;
     C.note = "";
     render();
@@ -1659,8 +2087,8 @@ window.T = window.T || {};
   function openThread(hex) {
     if (!dmsOpen()) { showList(); say("Direct messages are closed. Open them first.", true); return false; }
     clearSearchState();
-    if (C.peer !== hex) C.replyTo = "";
-    C.tab = "dms"; C.roomId = ""; C.peer = hex; C.note = ""; C.contactDraft = null;
+    if (C.peer !== hex) { C.replyTo = ""; C.editing = ""; }
+    C.tab = "dms"; C.roomId = ""; C.peer = hex; C.reqView = false; C.note = ""; C.contactDraft = null;
     render();
     loadHistory("dm", hex);
     markRead();
@@ -1698,14 +2126,23 @@ window.T = window.T || {};
     }).catch(function (err) { say(errText(err, "Could not leave the room."), true); return null; });
   }
   function loadThreads() {
-    api("GET", "/api/chat/dms").then(function (j) {
+    if (!enabled() || !dmsOpen()) return Promise.resolve(null);
+    return api("GET", "/api/chat/dms").then(function (j) {
       var th = j && Array.isArray(j.threads) ? j.threads : [];
+      var rq = j && Array.isArray(j.requests) ? j.requests : [];
       var failed = j && isFinite(+j.decrypt_failed) ? Math.max(0, +j.decrypt_failed) : C.dmDecryptFailed;
-      var same = JSON.stringify(th) === JSON.stringify(C.dms) && failed === C.dmDecryptFailed;
+      var same = JSON.stringify(th) === JSON.stringify(C.dms) && JSON.stringify(rq) === JSON.stringify(C.requests) && failed === C.dmDecryptFailed;
       C.dms = th;
+      C.requests = rq;
       C.dmDecryptFailed = failed;
-      if (!same && C.mode === "main:dms:") render(true);
-    }).catch(function () { /* keep the last list */ });
+      if (C.status) C.status.requests = rq.length;
+      if (!same) {
+        if (C.mode === "main:dms:") render(true);
+        else if (C.tab === "requests") paintRequests();
+        else if (refs.chats) { C.rowsSig = ""; renderChatRows(); }
+      }
+      return j;
+    }).catch(function () { return null; /* keep the last list */ });
   }
 
   // ---------------------------------------------------------------- status and long poll
@@ -1760,6 +2197,7 @@ window.T = window.T || {};
             if (got) {
               if (C.open && viewScope().scope !== "all") markRead();
               else refreshStatus();
+              if (C.open && (C.tab === "list" || C.tab === "requests")) loadThreads();
             }
           }
           backoff = 1000;
@@ -1803,6 +2241,7 @@ window.T = window.T || {};
     root.setAttribute("aria-hidden", "true");
     root.inert = true;
     hideInvite();                                         // an invite code never outlives the open panel
+    hideCard(); C.cardPeek = null;
     var b = document.getElementById("btn-chat");
     if (b) { b.classList.remove("on"); b.setAttribute("aria-expanded", "false"); if (root.contains(document.activeElement)) b.focus(); }
     if (enabled()) restartPoll();
@@ -1822,10 +2261,12 @@ window.T = window.T || {};
     unreadMentions: function () { return enabled() && C.status ? Math.max(0, +C.status.unread_mentions || 0) : 0; },
     search: runSearch, clearSearch: clearSearch, searchResults: function () { return C.searchResults; },
     exportHistory: exportHistory, openThread: openThread, openContact: openContactForm, setTab: setTab,
+    openRequests: openRequests, openRequest: openRequest, requests: function () { return C.requests; }, quick: quickGo,
+    showCard: showCard, startEdit: startEdit, unsend: unsend,
     openRoom: enterRoom, openDms: openDms, showList: showList, rooms: rooms,
     view: function () { return { tab: C.tab, room_id: C.roomId, peer: C.peer }; },
     /** Forget messages and stop polling (tests and a disable). */
-    reset: function () { stopPoll(); hideInvite(); C.events = {}; C.order = []; C.publish = {}; C.profiles = {}; C.cursor = 0; C.histCursor = {}; C.replyTo = ""; C.draft = ""; C.note = ""; C.card = null; C.picking = false; C.tab = "list"; C.roomId = ""; C.peer = ""; C.dms = []; C.mode = ""; C.rowsSig = ""; C.dmDecryptFailed = 0; C.contacts = {}; C.contactsLoaded = false; C.contactDraft = null; C.mentions = {}; C.mutes = []; clearSearchState(); }
+    reset: function () { stopPoll(); hideInvite(); C.events = {}; C.order = []; C.publish = {}; C.profiles = {}; C.cursor = 0; C.histCursor = {}; C.replyTo = ""; C.draft = ""; C.note = ""; C.card = null; C.picking = false; C.tab = "list"; C.roomId = ""; C.peer = ""; C.dms = []; C.requests = []; C.reqView = false; C.editing = ""; C.myCard = null; C.cardPeek = null; C.quick = ""; C.mode = ""; C.rowsSig = ""; C.dmDecryptFailed = 0; C.contacts = {}; C.contactsLoaded = false; C.contactDraft = null; C.mentions = {}; C.mutes = []; clearSearchState(); }
   };
 
   function init() {

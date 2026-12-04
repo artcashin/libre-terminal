@@ -28,6 +28,14 @@ from chat import room as R  # noqa: E402
 from chat.service import ChatService  # noqa: E402
 from chat.store import ChatStore  # noqa: E402
 
+# Transport tests: strangers' DMs go straight to the inbox and the global room asks no proof of work here; message
+# requests and the global room's proof of work are covered in test_chat_contacts.py.
+import chat.constants as _K  # noqa: E402
+import chat.store as _S  # noqa: E402
+
+_K.GLOBAL_POW_BITS = 0
+_S.DEFAULT_SETTINGS["dm_strangers"] = "allow"
+
 from nostr_fake_relay import FakeRelay  # noqa: E402
 
 BASELINE_THREADS = set(threading.enumerate())

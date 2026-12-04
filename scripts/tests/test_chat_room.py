@@ -36,6 +36,14 @@ from chat import http_api  # noqa: E402
 from chat import moderation  # noqa: E402
 from chat import room  # noqa: E402
 from chat.service import ROOM_SUB, ChatService, room_sub_id  # noqa: E402
+
+# Transport tests: strangers' DMs go straight to the inbox and the global room asks no proof of work here; message
+# requests and the global room's proof of work are covered in test_chat_contacts.py.
+import chat.constants as _K  # noqa: E402
+import chat.store as _S  # noqa: E402
+
+_K.GLOBAL_POW_BITS = 0
+_S.DEFAULT_SETTINGS["dm_strangers"] = "allow"
 from chat.store import ChatStore  # noqa: E402
 
 from nostr_fake_relay import FakeRelay  # noqa: E402
@@ -701,7 +709,8 @@ def test_settings_and_migration():
         row = svc.store.get_event("44" * 32)
         check(row and row["content"] == "old" and set(row) == {"seq", "id", "kind", "pubkey", "created_at",
                                                                "received_at", "scope", "peer", "reply_to", "content",
-                                                               "tags", "deleted"}, "old rows read with unchanged keys")
+                                                               "tags", "deleted", "edited_at"}
+              and row["edited_at"] == 0, "old rows read (edited_at added by the migration)")
         check(svc.store.get_outer_ref("44" * 32) == ("", ""), "old rows carry no outer ref")
     finally:
         svc.shutdown()

@@ -183,7 +183,7 @@ def wrap_room_event(room: RoomKey, author_sk: bytes, inner: dict, *, created_at:
     tags = [["e", room.room_id, "", "root"]]
     if pow_bits > 0:
         outer = moderation.mine_pow_event(eph_sk, constants.KIND_CHANNEL_MESSAGE, content, tags, pow_bits,
-                                          created_at=ts)
+                                          created_at=ts, max_attempts=max(200000, 64 << pow_bits))
     else:
         outer = events.build_event(eph_sk, constants.KIND_CHANNEL_MESSAGE, content, tags, ts)
     if len(_json(outer).encode("utf-8")) > constants.ROOM_MAX_OUTER_BYTES:

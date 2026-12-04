@@ -27,6 +27,18 @@ GLOBAL_ROOM_NAME = "Global"
 PRIVATE_ROOM_INFO = b"libre-terminal/private-room/v1"
 DM_KEY_INFO = b"libre-terminal/dm/v1"
 INVITE_HRP = "ltroom"                  # private room invite code: bech32 TLV (0 = 32-byte secret, 1 = display name)
+CONTACT_HRP = "ltcontact"              # contact card: bech32 TLV (0 = pubkey, 1 = name, 2 = inbox relay, 3 = intro code)
+CONTACT_CARD_INFO = b"libre-terminal/contact-card/v1"
+CARD_INTRO_BYTES = 8                   # the intro code of a card: derived from the key and the card epoch, never stored
+MAX_CARD_NAME_BYTES = 128
+DM_STRANGERS = ("requests", "drop", "allow")   # direct messages from people who are not contacts
+MAX_REQUEST_THREADS = 50               # message requests kept (newest first), apart from the inbox threads
+MAX_REQUEST_MESSAGES = 20              # messages kept per request
+DM_CONTROL_TAGS = ("lt-edit", "lt-unsend")     # inside a DM rumor: edit or unsend one of the author's own messages
+HELLO_TAG = "lt-hello"                 # inside a DM rumor: "I added you from your card" (+ the card's intro code)
+RETENTION_DM_CONTROLS = 2000
+# Global room posts carry NIP-13 proof of work on the outer wrap (read at call time, so tests can lower it)
+GLOBAL_POW_BITS = 16
 MAX_ROOMS = 12                         # rooms kept in settings (joined, or left with their history)
 MAX_ROOM_NAME_BYTES = 32               # private room display name (UTF-8)
 MAX_PROFILE_NAME_CHARS = 64            # the ["name", ...] tag of inner room events and DM rumors

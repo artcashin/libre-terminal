@@ -88,7 +88,7 @@ def wait_until(fn, timeout=8.0, step=0.05):
 
 DISABLED = {"enabled": False, "identity": None, "rooms": [], "dms_open": False, "dms_notify_closed": "none", "relays": [], "relay_urls": [],
             "unread": {"room": 0, "dm": 0}, "unread_mentions": 0, "cursor": 0, "pow_min": 0, "dm_relays": [],
-            "dm_decrypt_failed": 0}
+            "dm_decrypt_failed": 0, "dm_strangers": "requests", "requests": 0}
 OTHER_ROUTES = [("GET", "/api/chat/feed?cursor=0&wait=0", None), ("GET", "/api/chat/dms", None),
                 ("POST", "/api/chat/send", {"scope": "room", "content": "hi"}),
                 ("POST", "/api/chat/identity", {"action": "generate"}), ("POST", "/api/chat/delete", {"id": "0" * 64}),
@@ -161,6 +161,14 @@ check(not local_paths.CHAT_DIR.exists(), "a refused enable writes nothing")
 # ---- the fake relay; the relay list is seeded before the first enable so the test never reaches a public relay
 from chat import crypto  # noqa: E402
 from chat import http_api  # noqa: E402
+
+# Transport tests: strangers' DMs go straight to the inbox and the global room asks no proof of work here; message
+# requests and the global room's proof of work are covered in test_chat_contacts.py.
+import chat.constants as _K  # noqa: E402
+import chat.store as _S  # noqa: E402
+
+_K.GLOBAL_POW_BITS = 0
+_S.DEFAULT_SETTINGS["dm_strangers"] = "allow"
 from nostr_fake_relay import FakeRelay  # noqa: E402
 
 relay = FakeRelay().start()
@@ -310,7 +318,7 @@ try:
         check(st == 400 and code_of(j) == "bad_request", f"feed {q} -> 400 (got {st} {j})")
     st, _, j = api("GET", "/api/chat/dms")
     check(st == 200 and len(j["threads"]) == 1 and j["threads"][0]["peer"] == PK_B, f"DM thread listed (got {j})")
-    check(set(j) == {"threads", "decrypt_failed"} and j["decrypt_failed"] == 0, "dms carries the decrypt-failure count")
+    check(set(j) == {"threads", "requests", "decrypt_failed"} and j["decrypt_failed"] == 0, "dms carries the decrypt-failure count")
     st, _, j = api("GET", "/api/chat/status")
     check(st == 200 and j["dm_decrypt_failed"] == 0, "status carries the decrypt-failure count")
     check(isinstance(j.get("unread_mentions"), int) and set(j["unread"]) == {"room", "dm"}, "status carries unread_mentions beside unread")

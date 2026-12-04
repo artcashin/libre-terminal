@@ -36,6 +36,7 @@ DB_FILE = "chat.db"
 ROOMS_DPAPI = "rooms.dpapi"
 ROOMS_SEALED = "rooms.sealed"
 PRIVATE_ROOM_DEFAULT_NAME = "Private room"
+CONTACT_ORIGINS = ("", "card", "hello", "accepted")
 NOTIFY_CLOSED = ("none", "mentions", "all")   # what a closed chat still receives: nothing, or kept subscribed
 
 
@@ -55,6 +56,8 @@ DEFAULT_SETTINGS = {
     "rooms": [global_room_entry()],
     "dms_open": True,
     "dms_notify_closed": "none",
+    "dm_strangers": "requests",
+    "card_epoch": 0,
 }
 MAX_POW = 32
 MAX_NICKNAME = 64
@@ -82,7 +85,8 @@ CREATE TABLE IF NOT EXISTS events (
     raw_json TEXT NOT NULL,
     deleted INTEGER NOT NULL DEFAULT 0,
     outer_id TEXT NOT NULL DEFAULT '',
-    outer_pubkey TEXT NOT NULL DEFAULT ''
+    outer_pubkey TEXT NOT NULL DEFAULT '',
+    edited_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS events_scope_seq ON events (scope, seq);
 CREATE INDEX IF NOT EXISTS events_scope_peer_created ON events (scope, peer, created_at);
@@ -123,7 +127,8 @@ CREATE TABLE IF NOT EXISTS contacts (
     pubkey TEXT PRIMARY KEY,
     nickname TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    origin TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -244,6 +249,11 @@ def sanitize_settings(raw) -> dict:
             s["relays"] = list(constants.DEFAULT_RELAYS)
     if "dm_relays" in raw:
         s["dm_relays"] = _clean_relays(raw.get("dm_relays"), constants.MAX_DM_RELAYS)
+    if raw.get("dm_strangers") in constants.DM_STRANGERS:
+        s["dm_strangers"] = raw["dm_strangers"]
+    epoch = raw.get("card_epoch")
+    if isinstance(epoch, int) and not isinstance(epoch, bool) and 0 <= epoch < 2 ** 32:
+        s["card_epoch"] = epoch
     pow_min = raw.get("pow_min")
     if isinstance(pow_min, int) and not isinstance(pow_min, bool) and 0 <= pow_min <= MAX_POW:
         s["pow_min"] = pow_min
@@ -466,6 +476,11 @@ class ChatStore:
                 for col in ("outer_id", "outer_pubkey"):      # databases written before room wraps
                     if col not in cols:
                         conn.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                if "edited_at" not in cols:                   # databases written before DM edits
+                    conn.execute("ALTER TABLE events ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0")
+                ccols = {r[1] for r in conn.execute("PRAGMA table_info(contacts)").fetchall()}
+                if "origin" not in ccols:                     # databases written before contact cards
+                    conn.execute("ALTER TABLE contacts ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
                 conn.commit()
                 self._conn = conn
                 self._enforce_retention_locked(dict(self.retention))
@@ -535,17 +550,21 @@ class ChatStore:
         return {"seq": r["seq"], "id": r["id"], "kind": r["kind"], "pubkey": r["pubkey"],
                 "created_at": r["created_at"], "received_at": r["received_at"], "scope": r["scope"],
                 "peer": r["peer"], "reply_to": r["reply_to"], "content": "" if deleted else r["content"],
-                "tags": [] if deleted else json.loads(r["tags_json"]), "deleted": deleted}
+                "tags": [] if deleted else json.loads(r["tags_json"]), "deleted": deleted,
+                "edited_at": 0 if deleted else int(r["edited_at"] or 0)}
 
     def query_events(self, cursor: int = 0, scope: str = "all", peer: str = "", limit: int = 200) -> list[dict]:
-        """Rows with seq > cursor, oldest first. scope "all" = every scope."""
+        """Rows with seq > cursor, oldest first. scope "all" = rooms, DMs, DM controls (edits and unsends) and message
+        requests; "dm" = DMs and their controls; "dmreq" = message requests only."""
         limit = max(1, min(int(limit), 5000))
         sql, args = "SELECT * FROM events WHERE seq > ?", [int(cursor)]
-        if scope and scope != "all":
+        if scope == "dm":
+            sql += " AND scope IN ('dm', 'dmctl')"
+        elif scope and scope != "all":
             sql += " AND scope = ?"
             args.append(scope)
         else:
-            sql += " AND scope IN ('room', 'dm')"
+            sql += " AND scope IN ('room', 'dm', 'dmctl', 'dmreq')"
         if peer:
             sql += " AND peer = ?"
             args.append(peer)
@@ -593,8 +612,10 @@ class ChatStore:
             return {r["pubkey"]: {"name": r["name"], "about": r["about"], "updated_at": r["updated_at"]} for r in rows}
 
     # ------------------------------------------------------------------ local contacts (never published)
-    def upsert_contact(self, pubkey: str, nickname: str, note: str = "", updated_at: int | None = None) -> dict:
-        """Save a local nickname (1..64 characters, no control characters) and note (up to 256) for a public key."""
+    def upsert_contact(self, pubkey: str, nickname: str, note: str = "", updated_at: int | None = None,
+                       origin: str | None = None) -> dict:
+        """Save a local nickname (1..64 characters, no control characters) and note (up to 256) for a public key.
+        origin ("" manual, "card", "hello", "accepted"): how the contact was made; None keeps the saved one."""
         if not is_hex64(pubkey):
             raise ValueError("pubkey must be 64 lowercase hex characters")
         if not isinstance(nickname, str) or not isinstance(note, str):
@@ -605,14 +626,18 @@ class ChatStore:
         note = _CONTROL.sub("", note).strip()
         if len(note) > MAX_NOTE:
             raise ValueError(f"note up to {MAX_NOTE} characters")
+        if origin is not None and origin not in CONTACT_ORIGINS:
+            raise ValueError("unknown contact origin")
         ts = int(time.time()) if updated_at is None else int(updated_at)
+        keep = "" if origin is None else ", origin=excluded.origin"
         with self._lock:
             db = self._db()
             with db:
-                db.execute("INSERT INTO contacts (pubkey, nickname, note, updated_at) VALUES (?,?,?,?) "
+                db.execute("INSERT INTO contacts (pubkey, nickname, note, updated_at, origin) VALUES (?,?,?,?,?) "
                            "ON CONFLICT(pubkey) DO UPDATE SET nickname=excluded.nickname, note=excluded.note, "
-                           "updated_at=excluded.updated_at", (pubkey, nickname, note, ts))
-        return {"pubkey": pubkey, "nickname": nickname, "note": note, "updated_at": ts}
+                           "updated_at=excluded.updated_at" + keep, (pubkey, nickname, note, ts, origin or ""))
+                row = db.execute("SELECT origin FROM contacts WHERE pubkey=?", (pubkey,)).fetchone()
+        return {"pubkey": pubkey, "nickname": nickname, "note": note, "updated_at": ts, "origin": row["origin"]}
 
     def delete_contact(self, pubkey: str) -> bool:
         with self._lock:
@@ -628,8 +653,8 @@ class ChatStore:
             if not self._db_exists():
                 return []
             rows = self._db().execute("SELECT * FROM contacts ORDER BY LOWER(nickname), pubkey").fetchall()
-            return [{"pubkey": r["pubkey"], "nickname": r["nickname"], "note": r["note"], "updated_at": r["updated_at"]}
-                    for r in rows]
+            return [{"pubkey": r["pubkey"], "nickname": r["nickname"], "note": r["note"], "updated_at": r["updated_at"],
+                     "origin": r["origin"]} for r in rows]
 
     def get_contacts(self, pubkeys=None) -> dict:
         """pubkey -> {nickname, note, updated_at} (every contact, or those of the given keys)."""
@@ -646,8 +671,8 @@ class ChatStore:
                     chunk = keys[i:i + 500]
                     rows += db.execute(f"SELECT * FROM contacts WHERE pubkey IN ({','.join('?' * len(chunk))})",
                                        chunk).fetchall()
-            return {r["pubkey"]: {"nickname": r["nickname"], "note": r["note"], "updated_at": r["updated_at"]}
-                    for r in rows}
+            return {r["pubkey"]: {"nickname": r["nickname"], "note": r["note"], "updated_at": r["updated_at"],
+                                  "origin": r["origin"]} for r in rows}
 
     # ------------------------------------------------------------------ local search and export
     @staticmethod
@@ -687,6 +712,106 @@ class ChatStore:
             if not self._db_exists():
                 return []
             return [self._row(r) for r in self._db().execute(sql, args).fetchall()]
+
+    # ------------------------------------------------------------------ message requests and DM controls
+    def has_dm_thread(self, peer: str) -> bool:
+        """True when the inbox holds any message of the thread with peer (either direction)."""
+        with self._lock:
+            if not self._db_exists():
+                return False
+            return self._db().execute("SELECT 1 FROM events WHERE scope='dm' AND peer=? LIMIT 1",
+                                      (peer,)).fetchone() is not None
+
+    def promote_request(self, peer: str) -> int:
+        """Move a message request into the inbox. -> rows moved."""
+        with self._lock:
+            if not self._db_exists():
+                return 0
+            db = self._db()
+            with db:
+                return db.execute("UPDATE events SET scope='dm' WHERE scope='dmreq' AND peer=?", (peer,)).rowcount
+
+    def delete_request(self, peer: str) -> tuple[int, int]:
+        """Forget a message request (and the sender's edits in it). -> (rows deleted, newest created_at among them)."""
+        with self._lock:
+            if not self._db_exists():
+                return 0, 0
+            db = self._db()
+            newest = db.execute("SELECT MAX(created_at) FROM events WHERE scope='dmreq' AND peer=?", (peer,)).fetchone()[0]
+            with db:
+                n = db.execute("DELETE FROM events WHERE scope='dmreq' AND peer=?", (peer,)).rowcount
+                db.execute("DELETE FROM events WHERE scope='dmctl' AND peer=? AND pubkey=?", (peer, peer))
+            return n, int(newest or 0)
+
+    def list_requests(self) -> list[dict]:
+        """[{peer, count, last_ts, last_content}] of the message requests, newest first."""
+        with self._lock:
+            if not self._db_exists():
+                return []
+            db = self._db()
+            rows = db.execute(
+                "SELECT peer, COUNT(*) AS n, MAX(created_at) AS last_ts FROM events WHERE scope='dmreq' AND deleted=0 "
+                "GROUP BY peer ORDER BY last_ts DESC, peer LIMIT ?", (constants.MAX_REQUEST_THREADS,)).fetchall()
+            out = []
+            for r in rows:
+                last = db.execute("SELECT content FROM events WHERE scope='dmreq' AND peer=? AND deleted=0 "
+                                  "ORDER BY created_at DESC, seq DESC LIMIT 1", (r["peer"],)).fetchone()
+                out.append({"peer": r["peer"], "count": int(r["n"]), "last_ts": int(r["last_ts"] or 0),
+                            "last_content": last["content"] if last else ""})
+            return out
+
+    def trim_requests(self, max_threads: int, per_thread: int) -> int:
+        """Keep the newest max_threads requests and the newest per_thread messages of each. -> rows deleted."""
+        with self._lock:
+            if not self._db_exists():
+                return 0
+            db = self._db()
+            with db:
+                n = db.execute(
+                    "DELETE FROM events WHERE scope='dmreq' AND peer NOT IN (SELECT peer FROM events WHERE "
+                    "scope='dmreq' GROUP BY peer ORDER BY MAX(created_at) DESC LIMIT ?)", (max(0, max_threads),)).rowcount
+                for (peer,) in db.execute("SELECT peer FROM events WHERE scope='dmreq' GROUP BY peer HAVING COUNT(*) > ?",
+                                          (max(0, per_thread),)).fetchall():
+                    n += db.execute(
+                        "DELETE FROM events WHERE scope='dmreq' AND peer=? AND seq NOT IN (SELECT seq FROM events "
+                        "WHERE scope='dmreq' AND peer=? ORDER BY created_at DESC, seq DESC LIMIT ?)",
+                        (peer, peer, max(0, per_thread))).rowcount
+            return n
+
+    def apply_dm_control(self, action: str, target_id: str, author: str, peer: str, content: str,
+                         created_at: int) -> bool:
+        """An edit ("edit": the newest one wins) or unsend ("unsend") of a stored DM, inbox or request, written by author
+        in the thread with peer. Any other row (a room message, another author, another thread) is left alone.
+        -> True when a row changed."""
+        if action not in ("edit", "unsend"):
+            raise ValueError("unknown DM control")
+        with self._lock:
+            if not self._db_exists():
+                return False
+            db = self._db()
+            with db:
+                if action == "unsend":
+                    cur = db.execute("UPDATE events SET deleted=1 WHERE id=? AND pubkey=? AND peer=? AND kind=? "
+                                     "AND scope IN ('dm', 'dmreq') AND deleted=0",
+                                     (target_id, author, peer, constants.KIND_DM))
+                else:
+                    cur = db.execute("UPDATE events SET content=?, edited_at=? WHERE id=? AND pubkey=? AND peer=? "
+                                     "AND kind=? AND scope IN ('dm', 'dmreq') AND deleted=0 AND edited_at < ?",
+                                     (content, int(created_at), target_id, author, peer, constants.KIND_DM,
+                                      int(created_at)))
+            return cur.rowcount > 0
+
+    def pending_dm_controls(self, target_id: str, author: str, peer: str) -> list[dict]:
+        """Stored controls of author in the thread with peer that may name target_id (the caller checks the tag)."""
+        if not is_hex64(target_id):
+            return []
+        with self._lock:
+            if not self._db_exists():
+                return []
+            rows = self._db().execute(
+                "SELECT * FROM events WHERE scope='dmctl' AND pubkey=? AND peer=? AND tags_json LIKE ? "
+                "ORDER BY created_at, seq", (author, peer, f'%"{target_id}"%')).fetchall()
+            return [self._row(r) for r in rows]
 
     # ------------------------------------------------------------------ relay cursors and acks
     def get_cursor(self, relay_url: str, sub_name: str) -> int | None:
@@ -858,7 +983,7 @@ class ChatStore:
 
     def _enforce_retention_locked(self, caps: dict) -> dict:
         db = self._conn
-        out = {"room": 0, "deletion": 0, "dm_threads": 0, "dm_per_thread": 0, "profiles": 0, "soft_cap": 0}
+        out = {"room": 0, "deletion": 0, "dm_controls": 0, "dm_threads": 0, "dm_per_thread": 0, "profiles": 0, "soft_cap": 0}
         with db:
             keep = max(0, int(caps["room"]))
             for (peer,) in db.execute("SELECT peer FROM events WHERE scope='room' GROUP BY peer HAVING COUNT(*) > ?",
@@ -870,6 +995,9 @@ class ChatStore:
             out["deletion"] = db.execute(           # deletions not matching a stored message share one room cap
                 "DELETE FROM events WHERE scope='deletion' AND seq NOT IN (SELECT seq FROM events "
                 "WHERE scope='deletion' ORDER BY created_at DESC, seq DESC LIMIT ?)", (keep,)).rowcount
+            out["dm_controls"] = db.execute(
+                "DELETE FROM events WHERE scope='dmctl' AND seq NOT IN (SELECT seq FROM events WHERE scope='dmctl' "
+                "ORDER BY created_at DESC, seq DESC LIMIT ?)", (constants.RETENTION_DM_CONTROLS,)).rowcount
             out["dm_threads"] = db.execute(
                 "DELETE FROM events WHERE scope='dm' AND peer NOT IN (SELECT peer FROM events WHERE scope='dm' "
                 "GROUP BY peer ORDER BY MAX(created_at) DESC LIMIT ?)", (max(0, int(caps["dm_threads"])),)).rowcount
@@ -894,10 +1022,15 @@ class ChatStore:
                 if total == 0:
                     break
                 chunk = max(1, total // 10)
-                with db:
-                    out["soft_cap"] += db.execute(
-                        "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY created_at, seq LIMIT ?)",
-                        (chunk,)).rowcount
+                with db:                          # message requests and edit/unsend rows go first
+                    gone = db.execute(
+                        "DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE scope IN ('dmreq', 'dmctl') "
+                        "ORDER BY created_at, seq LIMIT ?)", (chunk,)).rowcount
+                    if not gone:
+                        gone = db.execute(
+                            "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY created_at, seq LIMIT ?)",
+                            (chunk,)).rowcount
+                    out["soft_cap"] += gone
                     db.execute("DELETE FROM relay_acks WHERE event_id NOT IN (SELECT id FROM events)")
         return out
 

@@ -27,6 +27,14 @@ from chat.relay import is_auth_required  # noqa: E402
 from chat.service import ChatService  # noqa: E402
 from chat.store import ChatStore, sanitize_settings  # noqa: E402
 
+# Transport tests: strangers' DMs go straight to the inbox and the global room asks no proof of work here; message
+# requests and the global room's proof of work are covered in test_chat_contacts.py.
+import chat.constants as _K  # noqa: E402
+import chat.store as _S  # noqa: E402
+
+_K.GLOBAL_POW_BITS = 0
+_S.DEFAULT_SETTINGS["dm_strangers"] = "allow"
+
 from nostr_fake_relay import FakeRelay  # noqa: E402
 
 BASELINE_THREADS = set(threading.enumerate())
@@ -314,7 +322,8 @@ def test_settings_store():
     st = ChatStore(d)
     s = st.load_settings()
     check("enabled" not in s and s["relays"] == list(K.DEFAULT_RELAYS), "defaults; enabled is never a setting")
-    check(set(s) == {"relays", "dm_relays", "pow_min", "rooms", "dms_open", "dms_notify_closed"}, f"setting keys {sorted(s)}")
+    check(set(s) == {"relays", "dm_relays", "pow_min", "rooms", "dms_open", "dms_notify_closed", "dm_strangers",
+                     "card_epoch"}, f"setting keys {sorted(s)}")
     check(s["rooms"] == [{"id": CH, "kind": "global", "name": "Global", "open": True, "notify_closed": "none"}]
           and s["dms_open"] is True and s["dms_notify_closed"] == "none", "fresh install: global room open, DMs open")
     check(not d.exists(), "loading settings creates nothing")

@@ -150,6 +150,6 @@ def is_event_muted(ev: dict, mutes: list[dict]) -> bool:
     scope = ev.get("scope")
     if scope == "room":
         return _matches(ev, mutes, ("pubkey", "event", "word"))
-    if scope == "dm":
+    if scope in ("dm", "dmreq"):
         return _matches(ev, mutes, ("pubkey",))
     return False

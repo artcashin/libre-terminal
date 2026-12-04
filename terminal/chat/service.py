@@ -26,6 +26,14 @@ de-duplication. Outgoing messages go to the recipient's kind-10050 inbox relays 
 else the pool relays) and a self-copy goes to the owner's own inbox relays. Inbox relays outside the pool get one
 short-lived connection per send.
 
+Message requests: a DM from someone who is not a contact and has no inbox thread yet is kept apart (scope "dmreq":
+no unread count, no notification, capped at MAX_REQUEST_THREADS x MAX_REQUEST_MESSAGES), dropped, or let in, as the
+owner's `dm_strangers` setting says. Accepting, saving the sender as a contact or writing to them moves the request
+into the inbox. A hello DM carrying the intro code of the owner's current contact card (card.py) goes straight in.
+Edits and unsends travel inside ordinary DM rumors (["lt-edit" | "lt-unsend", id]); they are kept as scope "dmctl"
+rows and change only a DM of the same author in the same thread. Global room wraps carry NIP-13 proof of work
+(constants.GLOBAL_POW_BITS), sent and required. Nothing new is visible to relays: all of it rides inside the wraps.
+
 No profile (kind 0), mute list (10000) or moderation kind (43 / 44) is ever published or read: the display name rides
 inside each signed inner room event and DM rumor as ["name", ...], and mutes stay in chat.db.
 """
@@ -41,7 +49,7 @@ from urllib.parse import urlsplit
 
 from websockets.sync.client import connect
 
-from . import blocklist, cards, constants, crypto, dm, events, moderation, room
+from . import blocklist, card, cards, constants, crypto, dm, events, moderation, qr, room
 from .events import is_hex64
 from .relay import RelayPool, is_auth_required
 from .store import PRIVATE_ROOM_DEFAULT_NAME, ChatStore
@@ -61,7 +69,10 @@ _HEX64_ANYCASE = re.compile(r"[0-9a-fA-F]{64}")
 _NAME_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f​-‏ -‮⁦-⁩﻿]")
 MAX_MENTIONS = 16
 MAX_QUERY_CHARS = 200
-_SETTING_KEYS = ("relays", "dm_relays", "pow_min", "dms_open", "dms_notify_closed")
+_SETTING_KEYS = ("relays", "dm_relays", "pow_min", "dms_open", "dms_notify_closed", "dm_strangers")
+HELLO_TEXT = "Hi! I added you as a contact from your contact card."
+UNSEND_TEXT = "Unsent a message."               # what a Libre Terminal before 1.5 shows for an unsend
+REQUEST_IGNORED_KEY = "dmreq_ignored:"           # meta: newest created_at of an ignored request, per sender
 
 
 def room_sub_id(room_id: str) -> str:
@@ -309,8 +320,12 @@ class ChatService:
             latest = 0
         ident = self._identity_info()
         ident.update({"exists": fmt is not None or unlocked, "format": fmt, "unlocked": unlocked})
+        try:
+            requests = len(self.list_requests())
+        except RuntimeError:
+            requests = 0
         return {"enabled": running, "running": running, "identity": ident, "relays": self.relay_health(),
-                "rooms": self.list_rooms(), "dms_open": settings["dms_open"],
+                "rooms": self.list_rooms(), "dms_open": settings["dms_open"], "requests": requests,
                 "dms_notify_closed": settings["dms_notify_closed"], "latest_seq": latest,
                 "dropped": self.dropped, "dm_decrypt_failed": decrypt_failed, "settings": settings}
 
@@ -624,6 +639,8 @@ class ChatService:
             return
         with self._state_lock:
             pow_min = self._settings["pow_min"]
+        if rk.room_id == constants.GLOBAL_CHANNEL_ID:
+            pow_min = max(pow_min, constants.GLOBAL_POW_BITS)
         if pow_min > 0 and not moderation.check_pow(ev, pow_min):
             self.dropped += 1
             return
@@ -798,12 +815,101 @@ class ChatService:
             if self._blocked(rumor):            # taken in like any other message, but never stored or shown
                 seq = None
             else:
-                self._learn_name(rumor["pubkey"], rumor["tags"], rumor["created_at"])
-                seq = self.store.insert_event(rumor, scope="dm", peer=res["peer"], reply_to=res["reply_to"])
+                seq = self._file_dm(rumor, res["peer"], res["reply_to"])
         self._remember(rumor["id"], None)
         if seq:
             self._notify()
         return True
+
+    @staticmethod
+    def _dm_control(ev: dict):
+        """("edit" | "unsend", target id) when a DM rumor edits or unsends another message, else None."""
+        for t in ev.get("tags") or []:
+            if isinstance(t, list) and len(t) >= 2 and t[0] in constants.DM_CONTROL_TAGS and is_hex64(t[1]):
+                return ("edit" if t[0] == "lt-edit" else "unsend"), t[1]
+        return None
+
+    def _is_contact(self, pubkey: str) -> bool:
+        return bool(self.store.get_contacts([pubkey]))
+
+    def _pubkey_muted(self, pubkey: str) -> bool:
+        return any(m.get("target_type") == "pubkey" and m.get("target") == pubkey for m in self._mutes())
+
+    def _dm_scope_for(self, rumor: dict) -> str | None:
+        """Where a DM of another user goes: "dm" (inbox), "dmreq" (message request) or None (dropped)."""
+        author = rumor["pubkey"]
+        if self._is_contact(author) or self.store.has_dm_thread(author):
+            return "dm"
+        if self._pubkey_muted(author):          # blocked or muted: dropped, even with a valid hello
+            return None
+        hello = next((t[1] for t in rumor["tags"] if len(t) >= 2 and t[0] == constants.HELLO_TAG), None)
+        with self._state_lock:
+            sk, epoch, mode = self._sk, self._settings["card_epoch"], self._settings["dm_strangers"]
+        if hello and sk is not None and card.intro_matches(sk, epoch, hello):
+            self._add_hello_contact(author, rumor)
+            return "dm"
+        if mode == "drop":
+            return None
+        if mode == "allow":
+            return "dm"
+        try:
+            ignored = int(self.store.get_meta(REQUEST_IGNORED_KEY + author, 0) or 0)
+        except (TypeError, ValueError):
+            ignored = 0
+        return None if rumor["created_at"] <= ignored else "dmreq"
+
+    def _free_nickname(self, pubkey: str, name: str) -> str:
+        """name, or name + " · " + 4 hex characters when it would read like a saved contact's or the owner's name (a
+        self-chosen name never impersonates someone already in the contact list)."""
+        name = clean_profile_name(name) or ("npub " + pubkey[:8])
+        taken = {c["nickname"].casefold() for k, c in self.store.get_contacts().items() if k != pubkey}
+        taken.add(self.my_name().casefold())
+        if name.casefold() in taken:
+            name = f"{name[:MAX_NAME_CHARS - 7]} · {pubkey[:4]}"
+        return name
+
+    def _add_hello_contact(self, pubkey: str, rumor: dict) -> None:
+        """A valid hello: the sender becomes a contact (origin "hello") unless already one; a pending request of
+        theirs moves to the inbox."""
+        self.store.promote_request(pubkey)
+        if self._is_contact(pubkey):
+            return
+        given = next((t[1] for t in rumor["tags"] if len(t) >= 2 and t[0] == "name"), "")
+        if blocklist.is_blocked(given):
+            given = ""
+        self.store.upsert_contact(pubkey, self._free_nickname(pubkey, given), "", origin="hello")
+
+    def _file_dm(self, rumor: dict, peer: str, reply_to) -> int | None:
+        """Store an unwrapped DM rumor (caller holds the write lock): inbox, request or control row. -> seq or None."""
+        with self._state_lock:
+            me = self._pubkey
+        author = rumor["pubkey"]
+        if author == me:                        # the owner's own message (another device): the thread is in the inbox
+            self.store.promote_request(peer)
+            scope = "dm"
+        else:
+            scope = self._dm_scope_for(rumor)
+            if scope is None:
+                return None
+        ctl = self._dm_control(rumor)
+        if ctl is not None:
+            if scope != "dm":                   # a requester's edit or unsend: applied, never stored (cannot fill the store)
+                self.store.apply_dm_control(ctl[0], ctl[1], author, peer, rumor["content"], rumor["created_at"])
+                return None
+            seq = self.store.insert_event(rumor, scope="dmctl", peer=peer)
+            if seq:
+                self.store.apply_dm_control(ctl[0], ctl[1], author, peer, rumor["content"], rumor["created_at"])
+            return seq
+        self._learn_name(author, rumor["tags"], rumor["created_at"])
+        seq = self.store.insert_event(rumor, scope=scope, peer=peer, reply_to=reply_to)
+        if seq:
+            for c in self.store.pending_dm_controls(rumor["id"], author, peer):   # an edit that came first
+                got = self._dm_control(c)
+                if got is not None and got[1] == rumor["id"]:
+                    self.store.apply_dm_control(got[0], rumor["id"], author, peer, c["content"], c["created_at"])
+            if scope == "dmreq":
+                self.store.trim_requests(constants.MAX_REQUEST_THREADS, constants.MAX_REQUEST_MESSAGES)
+        return seq
 
     def _on_dm_relays(self, ev: dict) -> bool:
         """kind 10050: keep the newest inbox relay list per author (meta dm_relays:<pubkey>)."""
@@ -1107,7 +1213,7 @@ class ChatService:
         if not ok:
             raise ValueError(f"message not sendable: {why}")
         try:
-            outer = room.wrap_room_event(rk, sk, ev, pow_bits=pow_bits)
+            outer = room.wrap_room_event(rk, sk, ev, pow_bits=max(pow_bits, self._room_pow(rk)))
         except ValueError as e:
             raise ValueError(f"message not sendable: {e}") from None
         self._remember(ev["id"], ev["created_at"])
@@ -1118,6 +1224,11 @@ class ChatService:
         acks = self._publish(outer)
         self._record_acks(ev["id"], acks)
         return {"event": ev, "outer": outer, "seq": seq, "relays": acks}
+
+    @staticmethod
+    def _room_pow(rk: room.RoomKey) -> int:
+        """Proof-of-work bits every wrap posted in this room carries (the global room only)."""
+        return constants.GLOBAL_POW_BITS if rk.room_id == constants.GLOBAL_CHANNEL_ID else 0
 
     def _record_acks(self, event_id: str, acks: dict) -> None:
         """Relay answers to a wrap, recorded under the inner id too (the id the client knows)."""
@@ -1142,13 +1253,15 @@ class ChatService:
         row = self.store.get_event(event_id)
         if row is not None and row["pubkey"] != me:
             raise ValueError("only your own messages can be deleted")
+        if row is not None and row["scope"] == "dm":
+            return self.unsend_dm(event_id)
         if row is not None and row["scope"] == "room" and is_hex64(row["peer"]):
             if room_id is not None and room_id != row["peer"]:
                 raise ValueError("the message belongs to another room")
             room_id = row["peer"]
         rk = self._sendable_room(room_id)
         ev = events.build_delete(sk, [event_id], reason, channel_id=rk.room_id)
-        outer = room.wrap_room_event(rk, sk, ev)
+        outer = room.wrap_room_event(rk, sk, ev, pow_bits=self._room_pow(rk))
         outer_id, outer_pub = self.store.get_outer_ref(event_id)
         outer_del = None
         if is_hex64(outer_id):
@@ -1336,7 +1449,8 @@ class ChatService:
     def send_dm(self, peer_pubkey: str, content: str, *, reply_to: str | None = None, extra_tags=None,
                 mentions=None) -> dict:
         """A private message (dm.py): the recipient's copy to their inbox relays, a self-copy to the owner's. The rumor
-        carries the owner's name."""
+        carries the owner's name. Writing to someone moves their message request into the inbox. An edit or unsend
+        (extra tag ["lt-edit" | "lt-unsend", id]) must name one of the owner's messages in this thread."""
         self._check_open()
         if not is_hex64(peer_pubkey):
             raise ValueError("invalid peer pubkey")
@@ -1359,6 +1473,12 @@ class ChatService:
         if mentions is not None:
             tagged = [peer_pubkey] + [t[1] for t in extra if len(t) >= 2 and t[0] == "p"]
             extra = extra + self._mention_tags(mentions, tagged)
+        ctl = self._dm_control({"tags": extra})
+        if ctl is not None:
+            target = self.store.get_event(ctl[1])
+            if (target is None or target["scope"] != "dm" or target["pubkey"] != me or target["peer"] != peer_pubkey
+                    or target["kind"] != constants.KIND_DM or target["deleted"]):
+                raise ValueError("only your own messages in this thread can be edited or unsent")
         extra_tags = (extra + self._name_tags()) or None
         rumor, to_peer, to_self = dm.wrap_dm_pair(sk, peer_pubkey, content, reply_to=reply_to, extra_tags=extra_tags)
         for w in (to_peer, to_self):
@@ -1369,7 +1489,13 @@ class ChatService:
         self._remember(rumor["id"], None)
         self._remember(to_peer["id"], None)
         self._remember(to_self["id"], None)
-        seq = self.store.insert_event(rumor, scope="dm", peer=peer_pubkey, reply_to=reply_to)
+        with self._write_lock:
+            if ctl is not None:
+                seq = self.store.insert_event(rumor, scope="dmctl", peer=peer_pubkey)
+                self.store.apply_dm_control(ctl[0], ctl[1], me, peer_pubkey, content, rumor["created_at"])
+            else:
+                self.store.promote_request(peer_pubkey)
+                seq = self.store.insert_event(rumor, scope="dm", peer=peer_pubkey, reply_to=reply_to)
         self._notify()
         targets = peer_relays or room_relays
         acks = self._publish_to(to_peer, targets)
@@ -1382,6 +1508,154 @@ class ChatService:
                     pass
         return {"id": rumor["id"], "event": rumor, "seq": seq, "relays": acks, "self_relays": self_acks,
                 "has_inbox": bool(peer_relays)}
+
+    def _own_dm(self, event_id: str) -> dict:
+        if not is_hex64(event_id):
+            raise ValueError("invalid event id")
+        with self._state_lock:
+            me = self._pubkey
+        row = self.store.get_event(event_id)
+        if (row is None or row["scope"] != "dm" or row["pubkey"] != me or row["kind"] != constants.KIND_DM
+                or row["deleted"] or not is_hex64(row["peer"])):
+            raise ValueError("only your own messages in a thread can be edited or unsent")
+        return row
+
+    def edit_dm(self, event_id: str, content: str) -> dict:
+        """Replace the text of one of the owner's DMs: on this computer at once, on the peer's Libre Terminal (and the
+        owner's other devices) when the edit arrives. Best effort: the first version may have been read already."""
+        row = self._own_dm(event_id)
+        return self.send_dm(row["peer"], content, extra_tags=[["lt-edit", event_id]])
+
+    def unsend_dm(self, event_id: str) -> dict:
+        """Take back one of the owner's DMs (best effort, like edit_dm)."""
+        row = self._own_dm(event_id)
+        return self.send_dm(row["peer"], UNSEND_TEXT, extra_tags=[["lt-unsend", event_id]])
+
+    # ------------------------------------------------------------------ message requests
+    def list_requests(self) -> list[dict]:
+        """[{peer, npub, name, count, last_ts, preview}] newest first; muted senders left out."""
+        rows = [r for r in self.store.list_requests() if not self._pubkey_muted(r["peer"])]
+        profiles = self.store.get_profiles([r["peer"] for r in rows]) if rows else {}
+        return [{"peer": r["peer"], "npub": crypto.nip19_encode("npub", r["peer"]),
+                 "name": (profiles.get(r["peer"]) or {}).get("name", ""), "count": r["count"], "last_ts": r["last_ts"],
+                 "preview": r["last_content"][:120]} for r in rows]
+
+    def accept_request(self, peer: str, nickname: str = "") -> dict:
+        """The sender becomes a contact (origin "accepted") and the request moves into the inbox."""
+        self._check_open()
+        if not is_hex64(peer):
+            raise ValueError("peer must be 64 lowercase hex characters")
+        have = self.store.get_contacts([peer]).get(peer)
+        if have is not None:
+            nick = nickname.strip() if isinstance(nickname, str) and nickname.strip() else have["nickname"]
+            c = self.store.upsert_contact(peer, nick, have["note"])
+        else:
+            prof = (self.store.get_profiles([peer]).get(peer) or {}).get("name", "")
+            nick = nickname.strip() if isinstance(nickname, str) and nickname.strip() else self._free_nickname(peer, prof)
+            c = self.store.upsert_contact(peer, nick, "", origin="accepted")
+        with self._write_lock:
+            moved = self.store.promote_request(peer)
+        self._notify()
+        return {"contact": c, "moved": moved}
+
+    def _forget_request(self, peer: str) -> int:
+        with self._write_lock:
+            n, newest = self.store.delete_request(peer)
+            try:
+                old = int(self.store.get_meta(REQUEST_IGNORED_KEY + peer, 0) or 0)
+            except (TypeError, ValueError):
+                old = 0
+            self.store.set_meta(REQUEST_IGNORED_KEY + peer, max(old, newest))
+        self._notify()
+        return n
+
+    def ignore_request(self, peer: str) -> dict:
+        """Forget a request; what it held does not come back, a newer message starts a new request."""
+        self._check_open()
+        if not is_hex64(peer):
+            raise ValueError("peer must be 64 lowercase hex characters")
+        return {"deleted": self._forget_request(peer)}
+
+    def block_request(self, peer: str) -> dict:
+        """Mute the sender (local, never published) and forget the request; nothing more from them is kept."""
+        self._check_open()
+        if not is_hex64(peer):
+            raise ValueError("peer must be 64 lowercase hex characters")
+        if self._is_contact(peer):
+            raise ValueError("this sender is a contact; mute them instead")
+        self.add_mute("pubkey", peer, "blocked from message requests")
+        return {"deleted": self._forget_request(peer)}
+
+    # ------------------------------------------------------------------ contact card
+    def my_card(self) -> dict:
+        """The owner's contact card: {code, qr (rows of "0"/"1"), npub, name, relays}. It carries the public key, the
+        display name, the inbox relays and the intro code of the current card epoch (never a secret key)."""
+        self._check_open()
+        sk = self._require_sk()
+        with self._state_lock:
+            me, epoch, inbox = self._pubkey, self._settings["card_epoch"], list(self._settings["dm_relays"])
+        name = self.my_name()
+        code = card.encode_card(me, name, inbox, card.intro_code(sk, epoch))
+        self._emit(code, code.upper())
+        return {"code": code, "qr": qr.encode_text(code.upper(), "M"), "npub": crypto.nip19_encode("npub", me),
+                "name": name, "relays": inbox}
+
+    def reset_card(self) -> dict:
+        """A new card epoch: cards handed out before still add the owner, but their hellos land in Requests."""
+        self._check_open()
+        self._require_sk()
+        with self._state_lock:
+            self._save_settings({**self._settings, "card_epoch": (self._settings["card_epoch"] + 1) % 2 ** 32})
+        return self.my_card()
+
+    def read_card(self, code: str) -> dict:
+        """What a card says, without adding anyone: {pubkey, npub, name, relays, has_intro, is_contact, is_me}."""
+        info = card.decode_card(code)
+        with self._state_lock:
+            me = self._pubkey
+        have = self.store.get_contacts([info["pubkey"]]).get(info["pubkey"])
+        name = "" if blocklist.is_blocked(info["name"]) else clean_profile_name(info["name"])
+        return {"pubkey": info["pubkey"], "npub": crypto.nip19_encode("npub", info["pubkey"]), "name": name,
+                "relays": info["relays"], "has_intro": bool(info["intro"]), "is_me": info["pubkey"] == me,
+                "is_contact": have is not None, "nickname": have["nickname"] if have else ""}
+
+    def add_contact_card(self, code: str, nickname: str = "", *, hello: bool = True) -> dict:
+        """Add the owner of a card as a contact at once (origin "card"; the card's inbox relays kept as a hint until
+        their own kind 10050 is seen). hello: also send a short DM carrying the card's intro code, so the owner of
+        the card gets this user straight in their inbox. -> {contact, hello: {sent, error?, relays?}}."""
+        self._check_open()
+        info = card.decode_card(code)
+        pk = info["pubkey"]
+        with self._state_lock:
+            me = self._pubkey
+        if pk == me:
+            raise ValueError("this is your own card")
+        have = self.store.get_contacts([pk]).get(pk)
+        given = nickname.strip() if isinstance(nickname, str) else ""
+        if given:
+            nick = given
+        elif have is not None:
+            nick = have["nickname"]
+        else:
+            nick = self._free_nickname(pk, "" if blocklist.is_blocked(info["name"]) else info["name"])
+        c = self.store.upsert_contact(pk, nick, have["note"] if have else "", origin="card")
+        if info["relays"] and self._load_dm_relays(pk) is None:
+            self.store.set_meta(f"dm_relays:{pk}", json.dumps({"relays": info["relays"], "updated_at": 0},
+                                                             separators=(",", ":")))
+        with self._write_lock:
+            self.store.promote_request(pk)
+        self._notify()
+        out = {"contact": {**c, "npub": crypto.nip19_encode("npub", pk)}, "hello": {"sent": False}}
+        if hello:
+            tag = [constants.HELLO_TAG, info["intro"]] if info["intro"] else [constants.HELLO_TAG]
+            try:
+                res = self.send_dm(pk, HELLO_TEXT, extra_tags=[tag])
+                out["hello"] = {"sent": True, "id": res["id"], "relays": res["relays"]}
+            except ConnectionError:
+                out["hello"] = {"sent": False, "error": "all_relays_down"}
+            except ValueError as e:
+                out["hello"] = {"sent": False, "error": str(e)}
+        return out
 
     # ------------------------------------------------------------------ threads and read marks
     def _sql(self, sql: str, args=()) -> list:
@@ -1415,10 +1689,15 @@ class ChatService:
             peer = r["peer"]
             if not is_hex64(peer):
                 continue
+            last = self._sql("SELECT pubkey, content FROM events WHERE scope='dm' AND peer=? AND deleted=0 "
+                             "ORDER BY created_at DESC, seq DESC LIMIT 1", (peer,))
+            c = contacts.get(peer) or {}
             out.append({"peer": peer, "npub": crypto.nip19_encode("npub", peer),
                         "name": (profiles.get(peer) or {}).get("name", ""), "last_ts": int(r["last_ts"] or 0),
                         "unread": int(r["unread"] or 0), "has_inbox": bool(self.get_peer_dm_relays(peer)),
-                        "nickname": (contacts.get(peer) or {}).get("nickname", "")})
+                        "nickname": c.get("nickname", ""), "contact": bool(c), "origin": c.get("origin", ""),
+                        "preview": (last[0]["content"] or "")[:120] if last else "",
+                        "last_mine": bool(last) and last[0]["pubkey"] == me})
         return out
 
     def _room_unread(self, room_id: str) -> int:
@@ -1509,11 +1788,15 @@ class ChatService:
                  "profile_name": (profiles.get(r["pubkey"]) or {}).get("name", "")} for r in rows]
 
     def set_contact(self, pubkey: str, nickname: str, note: str = "") -> dict:
-        """Save a local nickname and note; stays in chat.db and is never sent to a relay."""
+        """Save a local nickname and note; stays in chat.db and is never sent to a relay. A message request of this
+        key moves into the inbox."""
         self._check_open()
         if not is_hex64(pubkey):
             raise ValueError("pubkey must be 64 lowercase hex characters")
         c = self.store.upsert_contact(pubkey, nickname, note)
+        with self._write_lock:
+            if self.store.promote_request(pubkey):
+                self._notify()
         prof = self.store.get_profiles([pubkey]).get(pubkey) or {}
         return {**c, "npub": crypto.nip19_encode("npub", pubkey), "profile_name": prof.get("name", "")}
 
@@ -1766,7 +2049,7 @@ class ChatService:
 
     # ------------------------------------------------------------------ settings
     def update_settings(self, **changes) -> dict:
-        """Change relays, dm_relays, pow_min, dms_open or dms_notify_closed. ValueError on bad input."""
+        """Change relays, dm_relays, pow_min, dms_open, dms_notify_closed or dm_strangers. ValueError on bad input."""
         self._check_open()
         unknown = set(changes) - set(_SETTING_KEYS)
         if unknown:
@@ -1794,6 +2077,10 @@ class ChatService:
             if changes["dms_notify_closed"] not in ("none", "mentions", "all"):
                 raise ValueError("dms_notify_closed must be none, mentions or all")
             clean["dms_notify_closed"] = changes["dms_notify_closed"]
+        if "dm_strangers" in changes:
+            if changes["dm_strangers"] not in constants.DM_STRANGERS:
+                raise ValueError("dm_strangers must be requests, drop or allow")
+            clean["dm_strangers"] = changes["dm_strangers"]
         with self._write_lock, self._state_lock:
             old_relays = self._pool_relays()
             old_dms = self._dms_active()
