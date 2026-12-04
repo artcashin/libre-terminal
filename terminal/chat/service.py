@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 
 from websockets.sync.client import connect
 
-from . import cards, constants, crypto, dm, events, moderation, room
+from . import blocklist, cards, constants, crypto, dm, events, moderation, room
 from .events import is_hex64
 from .relay import RelayPool, is_auth_required
 from .store import PRIVATE_ROOM_DEFAULT_NAME, ChatStore
@@ -229,6 +229,7 @@ class ChatService:
             locked_rooms = (self._secrets_state == "locked"
                             or any(r["kind"] == "private" and r["id"] not in self._room_keys
                                    for r in self._settings["rooms"]))
+        self._purge_blocked(pub)
         if locked_rooms:
             self._load_room_secrets()
         if pool is not None and (changed or locked_rooms):  # start (or re-address) the DM and private room subs
@@ -693,6 +694,21 @@ class ChatService:
                 return sub_id in self._discovery and self._discovery_authors.get(sub_id) == author
         return False
 
+    # ------------------------------------------------------------------ built-in slur filter (blocklist.py)
+    def _blocked(self, ev: dict) -> bool:
+        """A message of another user carrying a blocked slur: dropped on arrival. The owner's own are never filtered."""
+        with self._state_lock:
+            me = self._pubkey
+        return ev.get("pubkey") != me and blocklist.is_blocked_event(ev)
+
+    def _purge_blocked(self, me: str) -> None:
+        """Once per blocklist version, with the owner's key known: forget stored messages of others that the filter
+        now drops, and display names it refuses. Never creates chat.db."""
+        try:
+            self.store.purge_blocked(me, blocklist.VERSION, blocklist.is_blocked_event, blocklist.is_blocked)
+        except (RuntimeError, OSError, ValueError):
+            pass
+
     # ------------------------------------------------------------------ local mutes (never published)
     def _mutes(self) -> list:
         try:
@@ -744,7 +760,7 @@ class ChatService:
         """Keep the newest display name an author signed into a room event or sealed into a DM rumor."""
         name = next((clean_profile_name(t[1]) for t in tags or []
                      if isinstance(t, list) and len(t) >= 2 and t[0] == "name"), "")
-        if not name:
+        if not name or blocklist.is_blocked(name):
             return
         with self._state_lock:
             if pubkey == self._pubkey:
@@ -779,8 +795,11 @@ class ChatService:
             if not self._dms_active():          # direct messages closed meanwhile
                 return None
             self._hook("dm-locked")
-            self._learn_name(rumor["pubkey"], rumor["tags"], rumor["created_at"])
-            seq = self.store.insert_event(rumor, scope="dm", peer=res["peer"], reply_to=res["reply_to"])
+            if self._blocked(rumor):            # taken in like any other message, but never stored or shown
+                seq = None
+            else:
+                self._learn_name(rumor["pubkey"], rumor["tags"], rumor["created_at"])
+                seq = self.store.insert_event(rumor, scope="dm", peer=res["peer"], reply_to=res["reply_to"])
         self._remember(rumor["id"], None)
         if seq:
             self._notify()
@@ -832,6 +851,8 @@ class ChatService:
             if not self._room_live(rk.room_id):
                 return None
             self._hook("room-locked", rk.room_id)
+            if self._blocked(ev):               # taken in like any other message, but never stored or shown
+                return True
             self._learn_name(ev["pubkey"], ev["tags"], ev["created_at"])
             inserted = self.store.insert_event(ev, scope="room", peer=rk.room_id, reply_to=reply_to,
                                                outer_id=outer_id, outer_pubkey=outer_pubkey)

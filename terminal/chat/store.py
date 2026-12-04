@@ -789,6 +789,37 @@ class ChatStore:
                 db.execute("DELETE FROM mutes WHERE source != 'self'")
                 db.execute("DELETE FROM meta WHERE key LIKE 'mute_list_ts:%'")
 
+    def purge_blocked(self, own_pubkey: str, version: int, event_blocked, name_blocked) -> int:
+        """Delete stored room messages and DMs of others that event_blocked(row) refuses, and blank the display names
+        name_blocked(name) refuses; once per version (meta blocklist_version). The owner's own rows are kept.
+        Nothing happens before chat.db exists. -> rows deleted."""
+        if not is_hex64(own_pubkey):
+            return 0
+        with self._lock:
+            if not self._db_exists():
+                return 0
+            db = self._db()
+            r = db.execute("SELECT value FROM meta WHERE key='blocklist_version'").fetchone()
+            if r is not None and str(r[0]) == str(int(version)):
+                return 0
+            gone = []
+            for row in db.execute("SELECT seq, pubkey, content, tags_json FROM events WHERE kind IN (?,?) AND pubkey != ?",
+                                  (constants.KIND_CHANNEL_MESSAGE, constants.KIND_DM, own_pubkey)).fetchall():
+                try:
+                    tags = json.loads(row["tags_json"])
+                except ValueError:
+                    tags = []
+                if event_blocked({"pubkey": row["pubkey"], "content": row["content"], "tags": tags}):
+                    gone.append((row["seq"],))
+            names = [(p["pubkey"],) for p in db.execute("SELECT pubkey, name FROM profiles WHERE pubkey != ?",
+                                                        (own_pubkey,)).fetchall() if name_blocked(p["name"])]
+            with db:
+                db.executemany("DELETE FROM events WHERE seq=?", gone)
+                db.executemany("UPDATE profiles SET name='' WHERE pubkey=?", names)
+                db.execute("INSERT INTO meta (key, value) VALUES ('blocklist_version', ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(int(version)),))
+            return len(gone)
+
     def set_own_profile_name(self, pubkey: str, name: str) -> None:
         """The owner's display name (local; it travels inside each message): always newer than the stored one."""
         with self._lock:
