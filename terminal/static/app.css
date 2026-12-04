@@ -397,8 +397,14 @@ iframe.dark-doc { filter: invert(0.9) hue-rotate(180deg); }
 .stmt-bar .chip[disabled] { opacity: .45; cursor: not-allowed; }
 
 /* ---------- Libre Chat drawer (opt-in, experimental, over Nostr) ---------- */
-#btn-chat { position: relative; }
-#btn-chat.on { border-color: var(--accent); color: var(--text); }
+#btn-chat { position: relative; display: inline-flex; align-items: center; gap: 6px; margin-left: 7px; color: var(--text); background: color-mix(in srgb, var(--accent) 12%, var(--surface-2)); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+#btn-chat::before { content: ""; position: absolute; left: -8px; top: 4px; bottom: 4px; width: 1px; background: var(--axis); }
+#btn-chat:hover { background: color-mix(in srgb, var(--accent) 18%, var(--surface-2)); }
+#btn-chat.on { background: color-mix(in srgb, var(--accent) 24%, var(--surface-2)); border-color: var(--accent); }
+#btn-chat .chat-badge { margin-left: 0; }
+.chat-ico-wrap { position: relative; display: inline-flex; color: var(--accent); }
+.chat-ico { width: 14px; height: 14px; display: block; }
+.chat-live { position: absolute; top: -2px; right: -3px; width: 6px; height: 6px; border-radius: 50%; background: var(--up); box-shadow: 0 0 0 1.5px var(--surface-2); }
 .chat-badge { display: inline-block; min-width: 16px; height: 16px; margin-left: 5px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: var(--accent-ink); font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; vertical-align: 1px; }
 #chat-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: 400px; max-width: 100vw; z-index: 400; display: flex; flex-direction: column; background: var(--surface-1); border-left: 1px solid var(--hair); box-shadow: -10px 0 30px rgba(0,0,0,.45); font-family: var(--font); color: var(--text); transform: translateX(100%); visibility: hidden; transition: transform .18s ease, visibility 0s linear .18s; }
 #chat-drawer.open { transform: none; visibility: visible; transition: transform .18s ease; }
@@ -526,7 +532,25 @@ iframe.dark-doc { filter: invert(0.9) hue-rotate(180deg); }
 .chat-mrow .chat-row-name { cursor: default; }
 .chat-mrow-acts { margin-left: auto; display: flex; gap: 2px; }
 .chat-mrow-acts .chat-leave-delete:hover { color: var(--down); }
-.chat-manage { padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid var(--hair); }
+.chat-sect { border-bottom: 1px solid var(--hair); }
+.chat-sect > summary { display: flex; align-items: center; gap: 8px; padding: 9px 2px; cursor: pointer; list-style: none; font-weight: 600; font-size: 13px; user-select: none; }
+.chat-sect > summary::-webkit-details-marker { display: none; }
+.chat-sect > summary::before { content: "\25B8"; color: var(--muted); font-size: 10px; width: 10px; transition: transform .12s ease; }
+.chat-sect[open] > summary::before { transform: rotate(90deg); }
+.chat-sect > summary:hover { color: var(--accent); }
+.chat-sect-meta { margin-left: auto; font-weight: 400; font-size: 11px; color: var(--muted); }
+.chat-sect-body { padding: 0 2px 10px 18px; }
+#chat-drawer .chat-sect-body > .chat-form:first-child, #chat-drawer .chat-sect-body > .chat-add .chat-add-form:first-child { border-top: none; padding-top: 0; }
+#chat-drawer .chat-sect-body p { margin: 0 0 6px; }
+.chat-mhead { display: flex; align-items: center; gap: 6px; padding: 0 4px 3px; font-size: 10px; text-transform: uppercase; letter-spacing: .4px; color: var(--muted); }
+.chat-mhead span:first-child { flex: 1; }
+.chat-mhead .chat-mhead-notify { width: 96px; }
+.chat-mhead .chat-mhead-state { width: 58px; text-align: center; }
+.chat-mrow .chat-row-top { gap: 6px; }
+.chat-mrow .chat-row-notify { margin: 0; flex: none; }
+.chat-mrow .chat-notify { width: 96px; }
+.chat-mrow .chat-mrow-acts { margin: 2px 0 0 4px; }
+.chat-disable-form { padding-top: 12px; }
 .chat-manage-hint { margin: 6px 4px; }
 .chat-mute-list { display: flex; flex-direction: column; margin: 4px 0; }
 .chat-mute { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-bottom: 1px solid var(--hair); font-size: 12px; }

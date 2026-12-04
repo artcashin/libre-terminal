@@ -2495,6 +2495,8 @@ window.__fcPromise = (async function (T) {
       chatBtn.click();
       await tick(20);
       ok(T.chat.isOpen() && drawer() && drawer().classList.contains("open"), "chat: #btn-chat opens #chat-drawer");
+      ok(chatBtn.getAttribute("aria-expanded") === "true" && chatBtn.querySelector("svg.chat-ico") && chatBtn.querySelector(".chat-btn-label").textContent === "Chat"
+        && document.getElementById("chat-live").classList.contains("hidden") && /off/.test(chatBtn.title), "chat: the Chat button has an icon, says expanded when open, and shows no live dot while chat is off");
       // b. disabled view: explanation, standing notice and one Enable button, no feed polling
       ok(qa(".chat-enable").length === 1 && shown(q(".chat-notice-block")) && /public and permanent/.test(q(".chat-notice-block").textContent)
         && /regulated firms/.test(q(".chat-notice-block").textContent), "chat: disabled view shows the standing compliance notice and one Enable Chat button");
@@ -2502,6 +2504,7 @@ window.__fcPromise = (async function (T) {
       chatBtn.click();
       await tick(800);
       ok(!T.chat.isOpen() && !drawer().classList.contains("open"), "chat: #btn-chat closes the drawer again");
+      ok(chatBtn.getAttribute("aria-expanded") === "false", "chat: the Chat button says collapsed when closed");
       ok(JSON.stringify(T.S.state) === before && !seen.some(function (s) { return /\/api\/state/.test(s); }), "chat: opening and closing the drawer leaves S.state untouched and saves nothing");
       ok(JSON.stringify(T.S.cur && T.S.cur.tabs ? T.S.cur.tabs.map(function (t) { return !!t.edited; }) : []) === editedBefore, "chat: opening and closing marks no tab edited");
 
@@ -2518,16 +2521,24 @@ window.__fcPromise = (async function (T) {
       ok(feedsFor(GID).length === 0 && !seen.some(function (s) { return /feed\?scope=dm/.test(s); }), "chat: landing on the list fetches no chat's history");
       q(".chat-to-settings").click();
       await tick(10);
+      ok(q(".chat-sect-chats").open && !q(".chat-sect-add").open && !q(".chat-sect-muted").open && !q(".chat-sect-profile").open && !q(".chat-sect-relays").open
+        && q(".chat-sect-add .chat-join-name") && q(".chat-sect-profile .chat-name-input") && q(".chat-sect-relays .chat-relay-list") && q(".chat-disable"),
+        "chat: Settings groups Chats (open), Add a room, Muted, Name and key backup, Relays (collapsed) with Disable Chat below");
+      q(".chat-sect-muted").open = true;
+      q(".chat-sect-muted").dispatchEvent(new Event("toggle"));
+      T.chat.setTab("list"); await tick(5); T.chat.setTab("settings"); await tick(10);
+      ok(q(".chat-sect-muted").open && q(".chat-sect-muted .chat-sect-meta").textContent === "2", "chat: a section stays open across tab switches and Muted shows its count");
       ok(T.chat.view().tab === "settings" && row(GID).querySelector(".chat-row-toggle").textContent === "Open" && row(GID).querySelector(".chat-row-toggle").classList.contains("is-open")
         && !row(GID).querySelector(".chat-leave"), "chat: Settings lists each chat with an Open state switch; the global room has no Leave");
       var sel = row(GID).querySelector("select.chat-notify");
       ok(sel && [].map.call(sel.options, function (o) { return o.value + ":" + o.textContent; }).join(",") === "none:None,mentions:Mentions,all:All"
-        && /Notify while closed/.test(row(GID).querySelector(".chat-row-notify").textContent) && row("dms").querySelector("select.chat-notify"),
+        && /Notify when closed/.test(q(".chat-mhead").textContent) && /Notify while closed/.test(row(GID).querySelector("select.chat-notify").getAttribute("aria-label")) && row("dms").querySelector("select.chat-notify"),
         "chat: every chat row has a Notify while closed select (None / Mentions / All)");
       ok(q(".chat-notify-note") && q(".chat-notify-note").textContent === "Notifications for a closed chat still download its messages.", "chat: Settings states that notifications download a closed chat's messages");
       T.chat.setTab("list");
       await tick(10);
       ok(shown(q(".chat-notice")) && q(".chat-notice").textContent === T.chat.notice, "chat: standing notice stays pinned in the open panel");
+      ok(!document.getElementById("chat-live").classList.contains("hidden") && /connected/.test(chatBtn.title) && !/not connected/.test(chatBtn.title), "chat: the Chat button shows the green live dot once relays are up");
       ok(q(".chat-dot.ok") && /4\/4 relays/.test(q(".chat-rel-text").textContent) && /r1\.example/.test(q(".chat-relays").title), "chat: all relays up shows a green 4/4 indicator with the URLs");
 
       // d. entering the global room: its history by room_id, read marker by room_id, Close but never Leave

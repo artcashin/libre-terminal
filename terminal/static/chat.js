@@ -15,13 +15,13 @@ window.T = window.T || {};
   var C = {
     status: null, open: false, tab: "list", roomId: "", peer: "", events: {}, order: [], profiles: {}, cursor: 0,
     polling: false, gen: 0, ctl: null, stateGen: 0, replyTo: "", publish: {}, dms: [], draft: "",
-    mode: "", note: "", card: null, picking: false, dmDecryptFailed: 0, histCursor: {}, rowsSig: "", mutes: [],
+    mode: "", note: "", card: null, picking: false, dmDecryptFailed: 0, histCursor: {}, rowsSig: "", mutes: [], sect: {},
     contacts: {}, contactDraft: null, mentions: {}, searchResults: null, searchQuery: "", searchKey: ""
   };
   var MAX_MENTION_ITEMS = 8, HANDLE_TAIL = "(?![A-Za-z0-9._-])";
   var IMPERSONATION_TIP = "Not a saved contact. The name this sender gives itself matches one of your saved contacts or your own name, but the key is different: it may be an impersonation.";
   var TICKER_RE = /^[A-Za-z0-9^][A-Za-z0-9.^=_-]{0,23}$/, CARD_ID_RE = /^[A-Za-z0-9:_.-]{1,128}$/, MAX_CARDS = 4;
-  var root = null, refs = {};
+  var root = null, refs = { sectMeta: {} };
 
   // ---------------------------------------------------------------- small helpers
   function el(tag, cls, text) {
@@ -350,6 +350,7 @@ window.T = window.T || {};
       while (b.firstChild) b.removeChild(b.firstChild);
       refs.list = refs.compose = refs.input = refs.send = refs.composeNote = refs.replyBar = refs.cardBtn = refs.attach = null;
       refs.chatsTab = refs.mentionMenu = refs.search = refs.chats = refs.invite = refs.mutes = null;
+      refs.sectMeta = {};
       refs.chatsKind = "";
       C.rowsSig = "";
       if (key === "loading") b.appendChild(el("div", "chat-empty muted", "Loading chat…"));
@@ -409,6 +410,11 @@ window.T = window.T || {};
     b.classList.toggle("hidden", !n);
     var m = enabled() ? Math.max(0, +st.unread_mentions || 0) : 0;
     b.classList.toggle("has-mention", m > 0);
+    var btnc = document.getElementById("btn-chat"), live = document.getElementById("chat-live");
+    var up = enabled() && relayCounts().up > 0;
+    if (live) live.classList.toggle("hidden", !up || !!n);          // the unread badge already says it is live
+    if (btnc) btnc.title = "Libre Chat (experimental)" + (!enabled() ? " · off" : up ? " · connected" : " · not connected")
+      + (n ? " · " + n + " unread" : "") + (m ? " · " + m + " mention" + (m === 1 ? "" : "s") : "");
     var tab = refs.chatsTab;
     if (tab) {
       var mb = tab.querySelector(".chat-mention-badge");
@@ -559,7 +565,6 @@ window.T = window.T || {};
   /** Settings section: the owner's local mutes (users, hidden messages, words), each with Unmute; add a muted word. */
   function mutedSection(v) {
     var m = el("div", "chat-manage chat-muted");
-    m.appendChild(el("div", "chat-label", "Muted"));
     m.appendChild(el("p", "muted small", "Mutes stay on this computer and are never published. A muted word hides room messages that contain it."));
     refs.mutes = el("div", "chat-mute-list");
     refs.mutes.setAttribute("role", "list");
@@ -604,6 +609,7 @@ window.T = window.T || {};
     if (!list) return;
     while (list.firstChild) list.removeChild(list.firstChild);
     var ms = Array.isArray(C.mutes) ? C.mutes : [];
+    if (refs.sectMeta.muted) refs.sectMeta.muted.textContent = ms.length ? String(ms.length) : "";
     if (!ms.length) { list.appendChild(el("div", "chat-empty muted small", "Nothing muted.")); return; }
     ms.forEach(function (m) {
       var type = String(m.type || ""), target = String(m.target || "");
@@ -638,15 +644,35 @@ window.T = window.T || {};
   /** Settings section: every chat with its open/closed state and notify-while-closed, plus the add-room forms. */
   function manageChats(v) {
     var m = el("div", "chat-manage");
-    m.appendChild(el("div", "chat-label", "Chats"));
-    m.appendChild(el("p", "muted small chat-room-note", ROOM_NOTE));
+    var hd = el("div", "chat-mhead");
+    hd.appendChild(el("span", "", "Chat"));
+    var hn = el("span", "chat-mhead-notify", "Notify when closed");
+    hn.title = NOTIFY_NOTE;
+    hd.appendChild(hn);
+    hd.appendChild(el("span", "chat-mhead-state", "State"));
+    m.appendChild(hd);
     refs.chats = el("div", "chat-rows chat-manage-rows");
     refs.chats.setAttribute("role", "list");
     refs.chatsKind = "manage";
     m.appendChild(refs.chats);
     m.appendChild(el("div", "muted small chat-notify-note", NOTIFY_NOTE));
-    addRoomForms(m);
     v.appendChild(m);
+  }
+  /** A collapsible Settings section; whether it is open is remembered while the page lives. Returns its body. */
+  function section(v, key, title, openByDefault) {
+    var d = el("details", "chat-sect chat-sect-" + key);
+    d.open = key in C.sect ? !!C.sect[key] : !!openByDefault;
+    var s = el("summary", "");
+    s.appendChild(el("span", "chat-sect-title", title));
+    var meta = el("span", "chat-sect-meta", "");
+    s.appendChild(meta);
+    refs.sectMeta[key] = meta;
+    d.appendChild(s);
+    d.addEventListener("toggle", function () { C.sect[key] = d.open; });
+    var body = el("div", "chat-sect-body");
+    d.appendChild(body);
+    v.appendChild(d);
+    return body;
   }
   /** One row per chat; redrawn only when what it shows changes (a poll never resets a select in use). */
   function renderChatRows() {
@@ -713,16 +739,10 @@ window.T = window.T || {};
     if (o.locked) name.appendChild(lockMark());
     if (o.tag) name.appendChild(el("span", "chat-row-kind", o.tag));
     top.appendChild(name);
-    var tg = btn(o.open ? "Open" : "Closed", "btn chat-row-toggle " + (o.open ? "is-open" : "is-closed"),
-      function (e) { e.currentTarget.disabled = true; o.toggle(!o.open); },
-      o.open ? "Open: click to close (stop receiving this chat)" : "Closed: click to open (receive and read this chat)");
-    tg.setAttribute("aria-pressed", o.open ? "true" : "false");
-    top.appendChild(tg);
-    row.appendChild(top);
-    var nl = el("label", "chat-row-notify");
-    nl.appendChild(el("span", "", "Notify while closed"));
+    var nl = el("span", "chat-row-notify");
     var sel = el("select", "chat-notify");
-    sel.title = NOTIFY_NOTE;
+    sel.title = "Notify while closed. " + NOTIFY_NOTE;
+    sel.setAttribute("aria-label", "Notify while closed: " + o.label);
     NOTIFY_OPTS.forEach(function (p) { var op = el("option", "", p[1]); op.value = p[0]; sel.appendChild(op); });
     sel.value = o.notify;
     sel.addEventListener("keydown", function (e) { if (e.key !== "Escape") e.stopPropagation(); });
@@ -733,13 +753,19 @@ window.T = window.T || {};
         .catch(function (err) { say(errText(err, "Could not change the notifications."), true); C.rowsSig = ""; render(); });
     });
     nl.appendChild(sel);
+    top.appendChild(nl);
+    var tg = btn(o.open ? "Open" : "Closed", "btn chat-row-toggle " + (o.open ? "is-open" : "is-closed"),
+      function (e) { e.currentTarget.disabled = true; o.toggle(!o.open); },
+      o.open ? "Open: click to close (stop receiving this chat)" : "Closed: click to open (receive and read this chat)");
+    tg.setAttribute("aria-pressed", o.open ? "true" : "false");
+    top.appendChild(tg);
+    row.appendChild(top);
     if (o.room && removable(o.room)) {
-      var rm = el("span", "chat-mrow-acts");
+      var rm = el("div", "chat-mrow-acts");
       rm.appendChild(btn("Leave", "chat-act chat-leave", function () { leaveRoom(o.room, false); }, "Remove this room from your list (history stays on this computer)"));
       rm.appendChild(btn("Delete", "chat-act chat-leave-delete", function () { leaveRoom(o.room, true); }, "Remove this room and its messages from this computer"));
-      nl.appendChild(rm);
+      row.appendChild(rm);
     }
-    row.appendChild(nl);
     return row;
   }
   function addRoomForms(v) {
@@ -1321,8 +1347,13 @@ window.T = window.T || {};
 
   function renderSettings(b) {
     var v = el("div", "chat-view chat-settings");
-    manageChats(v);
-    mutedSection(v);
+    manageChats(section(v, "chats", "Chats", true));
+    var add = section(v, "add", "Add a room", false);
+    add.appendChild(el("p", "muted small chat-room-note", ROOM_NOTE));
+    addRoomForms(add);
+    mutedSection(section(v, "muted", "Muted", false));
+    var prof = section(v, "profile", "Name and key backup", false);
+    var conn = section(v, "relays", "Relays and spam filter", false);
     var id = identity() || {};
     // display name (local; it rides inside each message, nothing is published as a profile)
     var pf = el("div", "chat-form chat-name-form");
@@ -1340,7 +1371,7 @@ window.T = window.T || {};
         .then(function () { say("Name saved."); refreshStatus(); })
         .catch(function (err) { say(errText(err, "Could not save the name."), true); });
     }));
-    v.appendChild(pf);
+    prof.appendChild(pf);
     // export
     var ex = el("div", "chat-form");
     ex.appendChild(el("div", "chat-label", "Back up your key (encrypted)"));
@@ -1355,7 +1386,7 @@ window.T = window.T || {};
         .catch(function (err) { say(errText(err, "Could not export the key."), true); });
     }));
     ex.appendChild(out);
-    v.appendChild(ex);
+    prof.appendChild(ex);
     // relays and filters
     var st = C.status || {};
     var rf = el("div", "chat-form");
@@ -1379,8 +1410,8 @@ window.T = window.T || {};
         .then(function (s) { say("Settings saved."); applyState(s); })
         .catch(function (err) { say(errText(err, "Could not save the settings."), true); });
     }));
-    v.appendChild(rf);
-    var off = el("div", "chat-form");
+    conn.appendChild(rf);
+    var off = el("div", "chat-form chat-disable-form");
     off.appendChild(btn("Disable Chat", "btn danger chat-disable", function () {
       api("POST", "/api/chat/enable", { enabled: false })
         .then(function (s) { applyState(s); })
@@ -1760,7 +1791,7 @@ window.T = window.T || {};
     root.setAttribute("aria-hidden", "false");
     root.inert = false;
     var b = document.getElementById("btn-chat");
-    if (b) b.classList.add("on");
+    if (b) { b.classList.add("on"); b.setAttribute("aria-expanded", "true"); }
     render();
     refreshStatus().then(function () { if (C.open) { markRead(); loadContacts(); } });
     if (enabled()) restartPoll();
@@ -1773,7 +1804,7 @@ window.T = window.T || {};
     root.inert = true;
     hideInvite();                                         // an invite code never outlives the open panel
     var b = document.getElementById("btn-chat");
-    if (b) { b.classList.remove("on"); if (root.contains(document.activeElement)) b.focus(); }
+    if (b) { b.classList.remove("on"); b.setAttribute("aria-expanded", "false"); if (root.contains(document.activeElement)) b.focus(); }
     if (enabled()) restartPoll();
   }
 
