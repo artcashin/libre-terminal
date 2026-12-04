@@ -20,6 +20,8 @@ Contract (every route but status and enable answers 409 {"code": "disabled"} whi
                             -> {cursor, events, profiles, relays, errors}
   GET  /api/chat/dms       -> {threads, decrypt_failed}
   GET  /api/chat/contacts  -> {contacts}
+  GET  /api/chat/mutes     -> {mutes: [{type: pubkey|event|word, target, reason, updated_at, pubkey?, name?, preview?}]}
+                            (the owner's local mutes; a hidden message carries its author and a short preview)
   GET  /api/chat/search    ?q&scope&room_id&peer&limit -> {query, events, profiles, contacts}
   GET  /api/chat/export    ?format=csv|json&scope&room_id&peer -> a download
   POST /api/chat/enable    {enabled, passphrase?} -> status
@@ -316,6 +318,29 @@ def _scope_peer(query: dict) -> tuple[str, str]:
 
 def _contacts_get() -> tuple:
     return 200, {"contacts": service().list_contacts()}, dict(NO_STORE)
+
+
+MUTE_PREVIEW_CHARS = 80
+
+
+def _mutes_get() -> tuple:
+    """The owner's local mutes, newest first. Users carry their profile name; hidden messages their author and a
+    short preview from the local store (nothing is asked of a relay)."""
+    svc = service()
+    out = []
+    for m in sorted(svc._mutes(), key=lambda r: -int(r.get("updated_at") or 0)):
+        tt, target = m.get("target_type"), m.get("target")
+        e = {"type": tt, "target": target, "reason": m.get("reason") or "", "updated_at": int(m.get("updated_at") or 0)}
+        if tt == "pubkey":
+            e["pubkey"], e["name"] = target, _name_of(svc, target)
+        elif tt == "event":
+            ev = svc.store.get_event(target) or {}
+            pk = ev.get("pubkey") or ""
+            text = " ".join(str(ev.get("content") or "").split())
+            e["pubkey"], e["name"] = pk, _name_of(svc, pk)
+            e["preview"] = text[:MUTE_PREVIEW_CHARS] + ("…" if len(text) > MUTE_PREVIEW_CHARS else "")
+        out.append(e)
+    return 200, {"mutes": out}, dict(NO_STORE)
 
 
 def _search(query: dict) -> tuple:
@@ -692,7 +717,7 @@ def _settings(body: dict) -> tuple:
 
 
 _GET = {"/api/chat/status": None, "/api/chat/feed": None, "/api/chat/dms": None, "/api/chat/contacts": None,
-        "/api/chat/search": None, "/api/chat/export": None}
+        "/api/chat/mutes": None, "/api/chat/search": None, "/api/chat/export": None}
 _POST = {"/api/chat/enable": _enable, "/api/chat/identity": _identity_route, "/api/chat/send": _send,
          "/api/chat/delete": _delete, "/api/chat/mute": _mute, "/api/chat/settings": _settings, "/api/chat/read": _read,
          "/api/chat/contacts": _contacts_post, "/api/chat/rooms": _rooms_route}
@@ -714,6 +739,8 @@ def _route(method: str, path: str, query: str, body: bytes | None) -> tuple:
             return _feed(q)
         if path == "/api/chat/contacts":
             return _contacts_get()
+        if path == "/api/chat/mutes":
+            return _mutes_get()
         if path == "/api/chat/search":
             return _search(q)
         if path == "/api/chat/export":

@@ -528,6 +528,11 @@ iframe.dark-doc { filter: invert(0.9) hue-rotate(180deg); }
 .chat-mrow-acts .chat-leave-delete:hover { color: var(--down); }
 .chat-manage { padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid var(--hair); }
 .chat-manage-hint { margin: 6px 4px; }
+.chat-mute-list { display: flex; flex-direction: column; margin: 4px 0; }
+.chat-mute { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-bottom: 1px solid var(--hair); font-size: 12px; }
+.chat-mute-kind { flex: none; width: 52px; font-size: 10px; text-transform: uppercase; letter-spacing: .4px; color: var(--muted); }
+.chat-mute-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-mute .chat-unmute { flex: none; }
 .chat-inline-link { background: none; border: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; }
 .chat-row-notify { display: flex; align-items: center; gap: 6px; margin: 3px 0 0 4px; font-size: 11px; color: var(--muted); }
 .chat-notify { font-size: 11px; }

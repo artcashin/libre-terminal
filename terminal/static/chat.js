@@ -15,7 +15,7 @@ window.T = window.T || {};
   var C = {
     status: null, open: false, tab: "list", roomId: "", peer: "", events: {}, order: [], profiles: {}, cursor: 0,
     polling: false, gen: 0, ctl: null, stateGen: 0, replyTo: "", publish: {}, dms: [], draft: "",
-    mode: "", note: "", card: null, picking: false, dmDecryptFailed: 0, histCursor: {}, rowsSig: "",
+    mode: "", note: "", card: null, picking: false, dmDecryptFailed: 0, histCursor: {}, rowsSig: "", mutes: [],
     contacts: {}, contactDraft: null, mentions: {}, searchResults: null, searchQuery: "", searchKey: ""
   };
   var MAX_MENTION_ITEMS = 8, HANDLE_TAIL = "(?![A-Za-z0-9._-])";
@@ -349,7 +349,7 @@ window.T = window.T || {};
       var b = refs.body;
       while (b.firstChild) b.removeChild(b.firstChild);
       refs.list = refs.compose = refs.input = refs.send = refs.composeNote = refs.replyBar = refs.cardBtn = refs.attach = null;
-      refs.chatsTab = refs.mentionMenu = refs.search = refs.chats = refs.invite = null;
+      refs.chatsTab = refs.mentionMenu = refs.search = refs.chats = refs.invite = refs.mutes = null;
       refs.chatsKind = "";
       C.rowsSig = "";
       if (key === "loading") b.appendChild(el("div", "chat-empty muted", "Loading chat…"));
@@ -555,6 +555,85 @@ window.T = window.T || {};
     v.appendChild(more);
     noteLine(v);
     b.appendChild(v);
+  }
+  /** Settings section: the owner's local mutes (users, hidden messages, words), each with Unmute; add a muted word. */
+  function mutedSection(v) {
+    var m = el("div", "chat-manage chat-muted");
+    m.appendChild(el("div", "chat-label", "Muted"));
+    m.appendChild(el("p", "muted small", "Mutes stay on this computer and are never published. A muted word hides room messages that contain it."));
+    refs.mutes = el("div", "chat-mute-list");
+    refs.mutes.setAttribute("role", "list");
+    m.appendChild(refs.mutes);
+    var f = el("form", "chat-form chat-add-form chat-mute-word-form");
+    var w = stopKeys(input("text", "Word or phrase to mute", "chat-mute-word"));
+    w.maxLength = 64;
+    f.appendChild(w);
+    var go = btn("Mute word", "btn");
+    go.type = "submit";
+    f.appendChild(go);
+    f.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var word = w.value.trim().toLowerCase();
+      if (!word || word.length > 64) { say("Type a word or phrase of up to 64 characters.", true); return; }
+      api("POST", "/api/chat/mute", { action: "mute", word: word }).then(function () {
+        w.value = "";
+        C.order = C.order.filter(function (id) {         // hide what is already on screen too
+          var x = C.events[id];
+          var drop = x && x.scope === "room" && String(x.content || "").toLowerCase().indexOf(word) >= 0;
+          if (drop) delete C.events[id];
+          return !drop;
+        });
+        say("Muted “" + word + "”.");
+        loadMutes();
+      }).catch(function (err) { say(errText(err, "Could not mute this word."), true); });
+    });
+    m.appendChild(f);
+    v.appendChild(m);
+    renderMutes();
+    loadMutes();
+  }
+  function loadMutes() {
+    return api("GET", "/api/chat/mutes", undefined, { cache: "no-store" }).then(function (j) {
+      C.mutes = j && Array.isArray(j.mutes) ? j.mutes : [];
+      renderMutes();
+      return C.mutes;
+    }).catch(function () { return null; });
+  }
+  function renderMutes() {
+    var list = refs.mutes;
+    if (!list) return;
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var ms = Array.isArray(C.mutes) ? C.mutes : [];
+    if (!ms.length) { list.appendChild(el("div", "chat-empty muted small", "Nothing muted.")); return; }
+    ms.forEach(function (m) {
+      var type = String(m.type || ""), target = String(m.target || "");
+      if (!/^(pubkey|event|word)$/.test(type) || !target) return;
+      var row = el("div", "chat-mute");
+      row.setAttribute("role", "listitem");
+      row.dataset.type = type;
+      row.dataset.target = target;
+      var who = function (pk) {
+        var c = C.contacts[pk];
+        return (c && c.nickname ? String(c.nickname) : String(m.name || "") || shortKey(pk)).slice(0, 64);
+      };
+      row.appendChild(el("span", "chat-mute-kind", type === "pubkey" ? "user" : type === "event" ? "message" : "word"));
+      var txt = type === "pubkey" ? who(target) : type === "word" ? "“" + target + "”"
+        : (m.pubkey ? who(String(m.pubkey)) + ": " : "") + (m.preview ? String(m.preview) : "(no longer stored)");
+      var t = el("span", "chat-mute-text", txt);
+      t.title = type === "word" ? target : type === "pubkey" ? target : String(m.preview || "");
+      row.appendChild(t);
+      var body = { action: "unmute" };
+      body[type === "pubkey" ? "pubkey" : type === "event" ? "event_id" : "word"] = target;
+      row.appendChild(btn(type === "event" ? "Unhide" : "Unmute", "chat-act chat-unmute", function (e) {
+        e.currentTarget.disabled = true;
+        api("POST", "/api/chat/mute", body).then(function () {
+          C.histCursor = {};                               // the next time a chat is entered its history comes back in full
+          say(type === "event" ? "Message shown again." : "Unmuted.");
+          loadMutes();
+        }).catch(function (err) { say(errText(err, "Could not unmute."), true); loadMutes(); });
+      }, type === "event" ? "Show this message again" : "Stop muting"));
+      list.appendChild(row);
+    });
   }
   /** Settings section: every chat with its open/closed state and notify-while-closed, plus the add-room forms. */
   function manageChats(v) {
@@ -1243,6 +1322,7 @@ window.T = window.T || {};
   function renderSettings(b) {
     var v = el("div", "chat-view chat-settings");
     manageChats(v);
+    mutedSection(v);
     var id = identity() || {};
     // display name (local; it rides inside each message, nothing is published as a profile)
     var pf = el("div", "chat-form chat-name-form");
@@ -1714,7 +1794,7 @@ window.T = window.T || {};
     openRoom: enterRoom, openDms: openDms, showList: showList, rooms: rooms,
     view: function () { return { tab: C.tab, room_id: C.roomId, peer: C.peer }; },
     /** Forget messages and stop polling (tests and a disable). */
-    reset: function () { stopPoll(); hideInvite(); C.events = {}; C.order = []; C.publish = {}; C.profiles = {}; C.cursor = 0; C.histCursor = {}; C.replyTo = ""; C.draft = ""; C.note = ""; C.card = null; C.picking = false; C.tab = "list"; C.roomId = ""; C.peer = ""; C.dms = []; C.mode = ""; C.rowsSig = ""; C.dmDecryptFailed = 0; C.contacts = {}; C.contactsLoaded = false; C.contactDraft = null; C.mentions = {}; clearSearchState(); }
+    reset: function () { stopPoll(); hideInvite(); C.events = {}; C.order = []; C.publish = {}; C.profiles = {}; C.cursor = 0; C.histCursor = {}; C.replyTo = ""; C.draft = ""; C.note = ""; C.card = null; C.picking = false; C.tab = "list"; C.roomId = ""; C.peer = ""; C.dms = []; C.mode = ""; C.rowsSig = ""; C.dmDecryptFailed = 0; C.contacts = {}; C.contactsLoaded = false; C.contactDraft = null; C.mentions = {}; C.mutes = []; clearSearchState(); }
   };
 
   function init() {

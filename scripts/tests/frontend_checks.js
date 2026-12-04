@@ -2419,6 +2419,8 @@ window.__fcPromise = (async function (T) {
     var origReq = T.request, keepStatus = T.chat.state(), keepOpenSec = T.openSecurity, keepConfirm = window.confirm;
     var seen = [], posts = [], statusNow = { enabled: false, identity: null, relays: [], unread: { room: 0, dm: 0 }, cursor: 0, dm_relays: [] }, sendReply = null;
     var ME = "a".repeat(64), BOB = "b".repeat(64), GID = "f0".repeat(32), NAMED = "ab".repeat(32), PRIV = "cd".repeat(32);
+    var HID = "9".repeat(64), mutesNow = [{ type: "pubkey", target: BOB, reason: "", updated_at: 3, pubkey: BOB, name: "<b>bob</b>" },
+      { type: "event", target: HID, reason: "", updated_at: 2, pubkey: BOB, name: "bob", preview: "buy <img src=x onerror=window.__muteXss=1> now" }];
     var inviteHold = null, INVITE = "ltroom1" + "qpzry9x8".repeat(8), XSSNAME = '<img src=x onerror="window.__roomXss=1">';
     var R = ["wss://r1.example", "wss://r2.example", "wss://r3.example", "wss://r4.example"];
     function relays(upCount) { return R.map(function (u, i) { return { url: u, state: i < upCount ? "connected" : "down", connected: i < upCount, last_error: i < upCount ? "" : "connection refused" }; }); }
@@ -2471,6 +2473,13 @@ window.__fcPromise = (async function (T) {
       if (url === "/api/chat/send") return resp(200, sendReply);
       if (url === "/api/chat/read") return resp(200, { ok: true, unread: { room: 0, dm: 0 }, unread_mentions: 0, rooms: statusNow.rooms || [] });
       if (url === "/api/chat/rooms") return roomsPost(body);
+      if (url === "/api/chat/mutes") return resp(200, { mutes: mutesNow });
+      if (url === "/api/chat/mute") {
+        var mk = body.pubkey ? ["pubkey", body.pubkey] : body.event_id ? ["event", body.event_id] : ["word", String(body.word || "").toLowerCase()];
+        mutesNow = mutesNow.filter(function (m) { return !(m.type === mk[0] && m.target === mk[1]); });
+        if (body.action !== "unmute") mutesNow.unshift({ type: mk[0], target: mk[1], reason: "", updated_at: 1 });
+        return resp(200, { ok: true, mutes: [] });
+      }
       if (url === "/api/chat/settings") {
         var patch = {};
         ["dms_open", "dms_notify_closed", "pow_min"].forEach(function (k) { if (k in body) patch[k] = body[k]; });
@@ -2729,6 +2738,29 @@ window.__fcPromise = (async function (T) {
       await tick(20);
       var sp = lastPost("/api/chat/settings");
       ok(sp && Array.isArray(sp.relays) && !("use_moderator" in sp) && "pow_min" in sp, "chat: Save settings posts relays and PoW, no moderator flag");
+      // l2. Muted: lists users and hidden messages (as text), unmutes, mutes and unmutes words
+      function muteRow(type, target) { return q('.chat-mute[data-type="' + type + '"][data-target="' + target + '"]'); }
+      ok(seen.some(function (s) { return s === "GET /api/chat/mutes"; }) && muteRow("pubkey", BOB) && muteRow("event", HID)
+        && muteRow("pubkey", BOB).querySelector(".chat-mute-text").textContent === "<b>bob</b>" && /^bob: buy <img/.test(muteRow("event", HID).querySelector(".chat-mute-text").textContent)
+        && !drawer().querySelector(".chat-muted img, .chat-muted b") && window.__muteXss === undefined
+        && muteRow("pubkey", BOB).querySelector(".chat-unmute").textContent === "Unmute" && muteRow("event", HID).querySelector(".chat-unmute").textContent === "Unhide",
+        "chat: Settings > Muted lists muted users and hidden messages as plain text with Unmute / Unhide");
+      muteRow("event", HID).querySelector(".chat-unmute").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/mute")) === JSON.stringify({ action: "unmute", event_id: HID }) && !muteRow("event", HID) && muteRow("pubkey", BOB),
+        "chat: Unhide posts {action: unmute, event_id} and the message leaves the list");
+      muteRow("pubkey", BOB).querySelector(".chat-unmute").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/mute")) === JSON.stringify({ action: "unmute", pubkey: BOB }) && !muteRow("pubkey", BOB) && /Nothing muted/.test(q(".chat-mute-list").textContent),
+        "chat: Unmute posts {action: unmute, pubkey}; an empty list says Nothing muted");
+      q(".chat-mute-word").value = "  Scam ";
+      submit(q(".chat-mute-word-form"));
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/mute")) === JSON.stringify({ action: "mute", word: "scam" }) && q(".chat-mute-word").value === ""
+        && muteRow("word", "scam") && muteRow("word", "scam").querySelector(".chat-mute-text").textContent === "“scam”", "chat: Mute word posts the trimmed lower-case word and lists it");
+      muteRow("word", "scam").querySelector(".chat-unmute").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/mute")) === JSON.stringify({ action: "unmute", word: "scam" }) && !muteRow("word", "scam"), "chat: a muted word can be unmuted");
       apply(st({ relays: [], relay_urls: ["wss://saved.example"], rooms: [room(GID, "global", "global", { open: false })], dms_open: false }));
       T.chat.setTab("list");
       await tick(10);

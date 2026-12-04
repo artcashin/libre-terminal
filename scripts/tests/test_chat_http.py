@@ -94,7 +94,7 @@ OTHER_ROUTES = [("GET", "/api/chat/feed?cursor=0&wait=0", None), ("GET", "/api/c
                 ("POST", "/api/chat/identity", {"action": "generate"}), ("POST", "/api/chat/delete", {"id": "0" * 64}),
                 ("POST", "/api/chat/mute", {"action": "mute", "word": "spam"}),
                 ("POST", "/api/chat/settings", {"pow_min": 1}), ("GET", "/api/chat/contacts", None),
-                ("GET", "/api/chat/search?q=x", None), ("GET", "/api/chat/export?format=csv", None),
+                ("GET", "/api/chat/mutes", None), ("GET", "/api/chat/search?q=x", None), ("GET", "/api/chat/export?format=csv", None),
                 ("POST", "/api/chat/contacts", {"action": "set", "pubkey": "0" * 64, "nickname": "x"}),
                 ("POST", "/api/chat/rooms", {"action": "join_name", "name": "macro"})]
 
@@ -336,10 +336,26 @@ try:
     check(st == 200 and any(m["target"] == first_id for m in j["mutes"]), "hide a message")
     st, _, j = api("POST", "/api/chat/mute", {"action": "mute", "word": "Scam"})
     check(st == 200 and any(m["target"] == "scam" for m in j["mutes"]), "mute a word (stored lower case)")
+    st, hs, j = api("GET", "/api/chat/mutes")
+    by = {m["type"]: m for m in (j or {}).get("mutes", [])}
+    first_ev = http_api.service().store.get_event(first_id)
+    want_prev = " ".join(first_ev["content"].split())[:80]
+    check(st == 200 and "no-store" in hs.get("cache-control", "") and set(by) == {"pubkey", "event", "word"}
+          and by["pubkey"]["target"] == PK_B and by["pubkey"]["pubkey"] == PK_B and by["pubkey"]["reason"] == "spam"
+          and by["event"]["target"] == first_id and by["event"]["pubkey"] == first_ev["pubkey"]
+          and by["event"]["preview"].startswith(want_prev) and by["word"]["target"] == "scam" and "preview" not in by["word"],
+          f"GET mutes lists the user, the hidden message (author + preview) and the word, no-store (got {st} {j})")
+    st, _, j = api("POST", "/api/chat/mutes", {})
+    check(st == 405, f"POST /api/chat/mutes -> 405 (got {st})")
     time.sleep(0.3)
     check(not {0, 43, 44, 10000} & {e.get("kind") for e in relay.received_events}, "D6: mutes are local: no kind 10000 / 43 / 44")
     st, _, j = api("POST", "/api/chat/mute", {"action": "unmute", "pubkey": PK_B})
     check(st == 200 and not any(m["target"] == PK_B for m in j["mutes"]), "unmute")
+    for body in ({"action": "unmute", "event_id": first_id}, {"action": "unmute", "word": "SCAM"}):
+        st, _, j = api("POST", "/api/chat/mute", body)
+        check(st == 200, f"unmute {body} (got {st} {j})")
+    st, _, j = api("GET", "/api/chat/mutes")
+    check(st == 200 and j["mutes"] == [], f"unhide and unmute word leave no mutes (got {j})")
     for bad in ({"action": "mute"}, {"action": "hide", "event_id": "zz"}, {"action": "boom", "pubkey": PK_B}, {"action": "mute", "pubkey": "x"}):
         st, _, j = api("POST", "/api/chat/mute", bad)
         check(st == 400 and code_of(j) == "bad_request", f"bad mute {bad} -> 400 (got {st} {j})")

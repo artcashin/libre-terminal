@@ -165,7 +165,7 @@ Standard library only. It serves the page and its static files, the built dashbo
 | `GET /vendor/plotly.min.js` | The Plotly bundle from the installed `plotly` package |
 | `POST /api/services/restart` | Optional JSON body `{"target": "backends"}`, or `"v5"` / `"v4"`. Answers `202` at once, resets the composite runtime caches, runs `launcher.py restart` in the background and warms the views afterwards. The top-bar **Restart** button (`#btn-restart`) calls it. |
 | `POST /api/clientlog` | A card reports an error; it is written to `local/logs/ui.log` under a reference code |
-| `GET`/`POST /api/chat/*` | Opt-in Libre Chat (status, long-poll feed, DM threads, enable, identity, rooms, send, delete, mute, settings, read, local contacts, local history search, CSV/JSON export with `Cache-Control: no-store`). Same origin only (never extra origins), never takes a `/x/*` slot, `HEAD`/`OPTIONS` return 405, 16 KiB body cap, max 4 concurrent long-pollers; `terminal/chat/` is imported only after `POST /api/chat/enable` in the running process |
+| `GET`/`POST /api/chat/*` | Opt-in Libre Chat (status, long-poll feed, DM threads, enable, identity, rooms, send, delete, mute, settings, read, local mutes list, local contacts, local history search, CSV/JSON export with `Cache-Control: no-store`). Same origin only (never extra origins), never takes a `/x/*` slot, `HEAD`/`OPTIONS` return 405, 16 KiB body cap, max 4 concurrent long-pollers; `terminal/chat/` is imported only after `POST /api/chat/enable` in the running process |
 
 Static files and the vendor bundle answer with an ETag (`304` when unchanged). `/api/state`, `/api/dashboards` and eligible text responses are gzip-compressed when the browser accepts gzip.
 
