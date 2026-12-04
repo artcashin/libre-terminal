@@ -8,7 +8,10 @@ Two layers:
   * a pattern for "name=value" / "name": "value" pairs whose name looks like a secret
     (api_key, apikey, key, token, access_token, secret, password, ...);
   * the literal values of the keys this computer actually has (local/api_keys.env and
-    ~/.openbb_platform/user_settings.json), wherever they appear.
+    ~/.openbb_platform/user_settings.json), wherever they appear;
+  * Nostr secret keys (nsec1..., ncryptsec1...) and chat room invite codes (ltroom1...) anywhere, and secrets
+    registered at run time with register_secret() (e.g. the chat identity and room secrets), masked from the
+    moment they are registered.
 """
 
 from __future__ import annotations
@@ -42,9 +45,26 @@ _PAIR = re.compile(
 # Authorization headers that end up in a message
 _BEARER = re.compile(r"(?i)\b(bearer|token)\s+[A-Za-z0-9._\-]{12,}")
 
+# Nostr secret keys in bech32 (NIP-19 nsec, NIP-49 ncryptsec) and Libre Chat private room invite codes (ltroom1...,
+# they carry the room secret), whatever the case
+_NOSTR = re.compile(r"(?i)ncryptsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{100,}|nsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}"
+                    r"|ltroom1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58,}")
+
 _known: list = []
 _known_at = [0.0]
 _lock = threading.Lock()
+_registered: set = set()            # register_secret(): checked on every call, outside the 5-minute cache
+_registered_snap = [()]             # the same, longest first (a tuple replaced whole: read without the lock)
+
+
+def register_secret(value: str) -> None:
+    """Mask this literal value (and its URL-encoded forms) from now on. Values under 8 characters are ignored."""
+    if not isinstance(value, str) or len(value) < 8:
+        return
+    from urllib.parse import quote, quote_plus  # noqa: PLC0415
+    with _lock:
+        _registered.update((value, quote(value, safe=""), quote_plus(value)))
+        _registered_snap[0] = tuple(sorted(_registered, key=len, reverse=True))
 
 
 def _key_values() -> list:
@@ -97,6 +117,10 @@ def redact(text) -> str:
         return s
     s = _PAIR.sub(lambda m: m.group(1) + MASK, s)
     s = _BEARER.sub(lambda m: m.group(1) + " " + MASK, s)
+    s = _NOSTR.sub(MASK, s)
+    for v in _registered_snap[0]:
+        if v in s:
+            s = s.replace(v, MASK)
     for v in _key_values():
         if v in s:
             s = s.replace(v, MASK)

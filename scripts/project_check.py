@@ -455,6 +455,11 @@ def check_ruff(root: Path = ROOT) -> tuple[str, list[str]]:
     return "fail", lines or [(r.stderr or "ruff failed").strip()]
 
 
+# Nostr secret keys (NIP-19 nsec, NIP-49 ncryptsec) and chat room invite codes (ltroom1); test fixtures under scripts/tests/ may hold throwaway keys
+_NOSTR_SECRET_RX = re.compile(r"(?i)ncryptsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{100,}|nsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}"
+                              r"|ltroom1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58,}")
+
+
 def _allow_ai_line(rel_str: str, line: str) -> bool:
     if rel_str == ".gitignore" and ("." + "cla" + "ude/") in line:
         return True
@@ -478,8 +483,11 @@ def check_hygiene(
         if rel.suffix not in TEXT_EXTS:
             continue
         rel_str = rel.as_posix()
+        nostr_ok = rel_str.startswith("scripts/tests/")
         txt = (root / rel).read_text(encoding="utf-8", errors="replace")
         for i, line in enumerate(txt.splitlines(), 1):
+            if not nostr_ok and _NOSTR_SECRET_RX.search(line):
+                issues.append(f"{rel_str}:{i}: contains Nostr secret key")
             if _PATH_RX.search(line) or (user_rx and user_rx.search(line)):
                 issues.append(f"{rel_str}:{i}: personal/machine path")
             if _AI_ATTR_RX.search(line) and not _allow_ai_line(rel_str, line):

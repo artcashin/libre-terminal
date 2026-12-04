@@ -39,19 +39,23 @@ RUN_DIR = LOCAL / "run"                         # pid files and the ports of the
 PORTS_FILE = RUN_DIR / "ports.json"
 LOGS_DIR = LOCAL / "logs"
 CACHE_DIR = LOCAL / "cache"                     # disk cache of slow or rate-limited sources (OECD, BIS, EIA, ...)
+CHAT_DIR = LOCAL / "chat"                       # opt-in Libre Chat (Nostr): identity, settings, chat.db (created on first use)
 DASHBOARDS_FILE = LOCAL / "dashboards.json"     # rebuilt by scripts/build_dashboards.py on every start
 KEYS_TEMPLATE = PROJECT / "config" / "api_keys.example.env"
 
 README_TEXT = """\
 PERSONAL DATA OF THIS COMPUTER - NEVER SHARE OR PUBLISH THIS FOLDER.
 
-It holds your API keys, saved dashboards and watchlists, logs and caches.
+It holds your API keys, saved dashboards and watchlists, Libre Chat keys and history, logs and caches.
 Everything outside this folder is the program itself.
 
   api_keys.env      your optional API keys (edit with Setup-Keys.cmd / setup-keys.sh)
   state/            saved layouts, watchlists and picks (state.json + daily backups)
   backends/         settings the two data backends write for themselves
   dashboards.json   the built-in dashboards, rebuilt on every start
+  chat/             Libre Chat (opt-in): your key and private-room codes (sealed to this Windows account,
+                    passphrase-encrypted elsewhere), settings and history; back the key up from Chat > Settings
+                    first when moving computers
   cache/, logs/, run/   caches, log files, process ids (safe to delete while stopped)
 
 Backup: copy this whole folder. Restore: stop the terminal, put it back.

@@ -2410,6 +2410,673 @@ window.__fcPromise = (async function (T) {
     }
   })();
 
+  // ---- Libre Chat drawer: off until enabled, lands on the chat list, open/closed chats, rooms and invite codes, never
+  // edits the layout, renders untrusted text inertly, failure states read clean.
+  // T.request is stubbed for the whole block (no relay or chat call leaves the page) and restored in finally.
+  await (async function () {
+    var chatBtn = document.getElementById("btn-chat");
+    ok(chatBtn && document.getElementById("chat-badge") && T.chat && typeof T.chat.open === "function", "chat: #btn-chat, #chat-badge and T.chat exist");
+    var origReq = T.request, keepStatus = T.chat.state(), keepOpenSec = T.openSecurity, keepConfirm = window.confirm;
+    var seen = [], posts = [], statusNow = { enabled: false, identity: null, relays: [], unread: { room: 0, dm: 0 }, cursor: 0, dm_relays: [] }, sendReply = null;
+    var ME = "a".repeat(64), BOB = "b".repeat(64), GID = "f0".repeat(32), NAMED = "ab".repeat(32), PRIV = "cd".repeat(32);
+    var inviteHold = null, INVITE = "ltroom1" + "qpzry9x8".repeat(8), XSSNAME = '<img src=x onerror="window.__roomXss=1">';
+    var R = ["wss://r1.example", "wss://r2.example", "wss://r3.example", "wss://r4.example"];
+    function relays(upCount) { return R.map(function (u, i) { return { url: u, state: i < upCount ? "connected" : "down", connected: i < upCount, last_error: i < upCount ? "" : "connection refused" }; }); }
+    function room(id, kind, name, extra) { return Object.assign({ id: id, kind: kind, name: name, open: true, notify_closed: "none", removable: kind !== "global", locked: false, unread: 0, mentions: 0 }, extra || {}); }
+    function st(extra) { return Object.assign({ enabled: true, identity: { pubkey: ME, npub: "npub1test", name: "me", locked: false, exists: true }, rooms: [room(GID, "global", "global")], dms_open: true, dms_notify_closed: "none", relays: relays(4), unread: { room: 0, dm: 0 }, unread_mentions: 0, cursor: 0, pow_min: 0, dm_relays: [] }, extra || {}); }
+    function apply(s) { T.chat.applyState(JSON.parse(JSON.stringify(s))); }
+    function resp(code, obj) { return Promise.resolve(new Response(JSON.stringify(obj), { status: code, headers: { "content-type": "application/json" } })); }
+    function tick(ms) { return new Promise(function (r) { setTimeout(r, ms || 0); }); }
+    function drawer() { return document.getElementById("chat-drawer"); }
+    function q(sel) { var d = drawer(); return d ? d.querySelector(sel) : null; }
+    function qa(sel) { var d = drawer(); return d ? [].slice.call(d.querySelectorAll(sel)) : []; }
+    function row(id) { return q('.chat-row[data-chat="' + id + '"]'); }
+    function composeOff() { var t = q(".chat-compose textarea"); return !t || t.disabled; }
+    function shown(el) { return !!el && !el.classList.contains("hidden") && el.getClientRects().length > 0; }
+    function feedsFor(id) { return seen.filter(function (s) { return /\/api\/chat\/feed/.test(s) && s.indexOf("room_id=" + id) >= 0; }); }
+    function lastPost(url) { var p = posts.filter(function (x) { return x.url === url; }); return p.length ? p[p.length - 1].body : null; }
+    function submit(form) { form.dispatchEvent(new Event("submit", { cancelable: true })); }
+    function ev(id, content, extra) { return Object.assign({ seq: 0, id: id, kind: 42, pubkey: BOB, created_at: 1764000000, scope: "room", peer: GID, reply_to: null, content: content, tags: [], deleted: false }, extra || {}); }
+    function roomsPost(b) {
+      var rs = (statusNow.rooms || []).slice(), a = b.action, hit = rs.filter(function (r) { return r.id === b.room_id; })[0], out = null;
+      if (a === "invite_code") return inviteHold ? inviteHold.then(function () { return resp(200, { code: INVITE }); }) : resp(200, { code: INVITE });
+      if (a === "join_name") { out = room(NAMED, "named", String(b.name)); rs.push(out); }
+      else if (a === "create_private" || a === "join_invite") { out = room(PRIV, "private", b.name || "Desk"); rs = rs.filter(function (r) { return r.id !== PRIV; }).concat([out]); }
+      else if (!hit) return resp(404, { detail: "Unknown room.", code: "unknown_room" });
+      else if (a === "leave" || a === "leave_delete") {
+        if (hit.kind === "global") return resp(400, { detail: "The global room cannot be left; close it instead.", code: "not_removable" });
+        rs = rs.filter(function (r) { return r.id !== hit.id; });
+      } else {
+        out = Object.assign({}, hit, a === "notify" ? { notify_closed: b.notify_closed } : { open: a === "open" });
+        rs = rs.map(function (r) { return r.id === hit.id ? out : r; });
+      }
+      statusNow = Object.assign({}, statusNow, { rooms: rs });
+      return resp(200, { ok: true, room: out, rooms: rs });
+    }
+    T.request = function (url, opts) {
+      url = String(url); seen.push(((opts && opts.method) || "GET") + " " + url);
+      if (url.indexOf("/api/chat/") !== 0) return origReq(url, opts);    // the page's own requests are not the chat's
+      var body = opts && opts.body ? JSON.parse(opts.body) : null;
+      if (body) posts.push({ url: url, body: body });
+      if (url === "/api/chat/status") return resp(200, statusNow);
+      if (url === "/api/chat/enable") { statusNow = body.enabled ? st() : { enabled: false, identity: null, relays: [] }; return resp(200, statusNow); }
+      if (url.indexOf("/api/chat/feed") === 0 && /wait=25/.test(url)) {
+        return new Promise(function (res, rej) {
+          var s = opts && opts.signal;
+          if (s) s.addEventListener("abort", function () { var e = new Error("aborted"); e.name = "AbortError"; rej(e); });
+        });
+      }
+      if (url.indexOf("/api/chat/feed") === 0) return resp(200, { cursor: 0, events: [], profiles: {}, relays: statusNow.relays || [], errors: [] });
+      if (url === "/api/chat/dms") return resp(200, { threads: [], decrypt_failed: 0 });
+      if (url === "/api/chat/send") return resp(200, sendReply);
+      if (url === "/api/chat/read") return resp(200, { ok: true, unread: { room: 0, dm: 0 }, unread_mentions: 0, rooms: statusNow.rooms || [] });
+      if (url === "/api/chat/rooms") return roomsPost(body);
+      if (url === "/api/chat/settings") {
+        var patch = {};
+        ["dms_open", "dms_notify_closed", "pow_min"].forEach(function (k) { if (k in body) patch[k] = body[k]; });
+        statusNow = Object.assign({}, statusNow, patch);
+        return resp(200, statusNow);
+      }
+      return resp(404, { detail: "Unknown chat route.", code: "not_found" });
+    };
+    try {
+      // a. open / close never touches the layout state and never schedules a save
+      var before = JSON.stringify(T.S.state), editedBefore = JSON.stringify(T.S.cur && T.S.cur.tabs ? T.S.cur.tabs.map(function (t) { return !!t.edited; }) : []);
+      apply(statusNow);
+      chatBtn.click();
+      await tick(20);
+      ok(T.chat.isOpen() && drawer() && drawer().classList.contains("open"), "chat: #btn-chat opens #chat-drawer");
+      // b. disabled view: explanation, standing notice and one Enable button, no feed polling
+      ok(qa(".chat-enable").length === 1 && shown(q(".chat-notice-block")) && /public and permanent/.test(q(".chat-notice-block").textContent)
+        && /regulated firms/.test(q(".chat-notice-block").textContent), "chat: disabled view shows the standing compliance notice and one Enable Chat button");
+      ok(!seen.some(function (s) { return /\/api\/chat\/feed/.test(s); }), "chat: disabled chat never polls /api/chat/feed");
+      chatBtn.click();
+      await tick(800);
+      ok(!T.chat.isOpen() && !drawer().classList.contains("open"), "chat: #btn-chat closes the drawer again");
+      ok(JSON.stringify(T.S.state) === before && !seen.some(function (s) { return /\/api\/state/.test(s); }), "chat: opening and closing the drawer leaves S.state untouched and saves nothing");
+      ok(JSON.stringify(T.S.cur && T.S.cur.tabs ? T.S.cur.tabs.map(function (t) { return !!t.edited; }) : []) === editedBefore, "chat: opening and closing marks no tab edited");
+
+      // c. Enable lands on the chat list (global room + direct messages), never inside the global room
+      T.chat.open();
+      await tick(20);
+      q(".chat-enable").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/enable")) === JSON.stringify({ enabled: true }), "chat: Enable posts {enabled: true}");
+      ok(T.chat.view().tab === "list" && q(".chat-rows") && row(GID) && row("dms") && !q(".chat-list") && !q(".chat-compose"), "chat: after Enable the drawer lands on the chat list, not inside a room");
+      ok(/Global room/.test(row(GID).querySelector(".chat-row-label").textContent) && row("dms").querySelector(".chat-row-label").textContent === "Direct messages"
+        && !q(".chat-row-toggle") && !q("select.chat-notify") && !q(".chat-join-name") && q(".chat-to-settings"), "chat: the Chats tab is a plain switcher (global room, direct messages); management lives in Settings");
+      ok(!row(GID).querySelector(".chat-leave") && !q(".chat-leave"), "chat: the global room has no Leave in the list");
+      ok(feedsFor(GID).length === 0 && !seen.some(function (s) { return /feed\?scope=dm/.test(s); }), "chat: landing on the list fetches no chat's history");
+      q(".chat-to-settings").click();
+      await tick(10);
+      ok(T.chat.view().tab === "settings" && row(GID).querySelector(".chat-row-toggle").textContent === "Open" && row(GID).querySelector(".chat-row-toggle").classList.contains("is-open")
+        && !row(GID).querySelector(".chat-leave"), "chat: Settings lists each chat with an Open state switch; the global room has no Leave");
+      var sel = row(GID).querySelector("select.chat-notify");
+      ok(sel && [].map.call(sel.options, function (o) { return o.value + ":" + o.textContent; }).join(",") === "none:None,mentions:Mentions,all:All"
+        && /Notify while closed/.test(row(GID).querySelector(".chat-row-notify").textContent) && row("dms").querySelector("select.chat-notify"),
+        "chat: every chat row has a Notify while closed select (None / Mentions / All)");
+      ok(q(".chat-notify-note") && q(".chat-notify-note").textContent === "Notifications for a closed chat still download its messages.", "chat: Settings states that notifications download a closed chat's messages");
+      T.chat.setTab("list");
+      await tick(10);
+      ok(shown(q(".chat-notice")) && q(".chat-notice").textContent === T.chat.notice, "chat: standing notice stays pinned in the open panel");
+      ok(q(".chat-dot.ok") && /4\/4 relays/.test(q(".chat-rel-text").textContent) && /r1\.example/.test(q(".chat-relays").title), "chat: all relays up shows a green 4/4 indicator with the URLs");
+
+      // d. entering the global room: its history by room_id, read marker by room_id, Close but never Leave
+      row(GID).querySelector(".chat-row-name").click();
+      await tick(30);
+      ok(T.chat.view().tab === "room" && T.chat.view().room_id === GID && feedsFor(GID).length === 1 && /scope=room&room_id=/.test(feedsFor(GID)[0]),
+        "chat: entering the global room fetches its feed by room_id");
+      var rd = lastPost("/api/chat/read");
+      ok(rd && rd.scope === "room" && rd.room_id === GID, "chat: entering a room marks it read by room_id");
+      ok(q(".chat-room-close") && !q(".chat-leave") && !q(".chat-leave-delete") && !q(".chat-invite-btn"), "chat: the global room offers Close, never Leave");
+      ok(!composeOff(), "chat: compose is enabled with an unlocked key and relays up");
+
+      // e. markup in a message stays text
+      T.chat.renderMessages([ev("1".repeat(64), '<img src=x onerror="window.__chatXss=1"> hi')], {});
+      await tick(20);
+      ok(window.__chatXss === undefined && drawer().querySelectorAll("img").length === 0 && /<img src=x/.test(q(".chat-msg .chat-text").textContent), "chat: HTML in a message renders as literal text (no <img>, no script)");
+      // image URL becomes a plain link
+      T.chat.renderMessages([ev("2".repeat(64), "look https://example.com/pic.png.", { created_at: 1764000001 })], {});
+      var link = q('a[href="https://example.com/pic.png"]');
+      ok(link && link.rel === "noopener noreferrer" && link.target === "_blank" && link.textContent === "https://example.com/pic.png" && drawer().querySelectorAll("img").length === 0,
+        "chat: image URL renders as a noopener link, never an <img>");
+      // $TICKER opens the security
+      var opened = [];
+      T.openSecurity = function (s) { opened.push(s); };
+      T.chat.renderMessages([ev("3".repeat(64), "Watch $AAPL closely, also $BRK.B and $7203.T but not $100", { created_at: 1764000002 })], {});
+      var tks = [].map.call(drawer().querySelectorAll(".chat-ticker"), function (b) { return b.textContent; });
+      ok(tks.join(",") === "$AAPL,$BRK.B,$7203.T", "chat: $TICKER tokens render as .chat-ticker buttons ($100 stays text)");
+      drawer().querySelector(".chat-ticker").click();
+      ok(opened.length === 1 && opened[0] === "AAPL", "chat: clicking $AAPL calls T.openSecurity(\"AAPL\")");
+      var frag = document.createElement("div");
+      frag.appendChild(T.chat.formatMessageNodes("x <b>y</b> $MSFT"));
+      ok(!frag.querySelector("b") && frag.querySelector(".chat-ticker") && frag.querySelector(".chat-ticker").tagName === "BUTTON", "chat: formatMessageNodes builds text, links and ticker buttons only");
+      T.chat.renderMessages([ev("c".repeat(64), "another room's text", { peer: NAMED, created_at: 1764000002 })], {});
+      ok(drawer().textContent.indexOf("another room's text") < 0, "chat: a room shows only its own messages (and a chat not in the list is never kept)");
+
+      // f1. partial relays down: amber, compose stays on
+      apply(st({ relays: relays(3) }));
+      ok(q(".chat-dot.warn") && /3\/4 relays/.test(q(".chat-rel-text").textContent) && /connection refused/.test(q(".chat-relays").title)
+        && !shown(q(".chat-banner")) && !composeOff(), "chat: partial relay outage shows amber 3/4 with errors and keeps compose enabled");
+      // f2. every relay down: red banner, compose off
+      apply(st({ relays: relays(0) }));
+      ok(q(".chat-dot.bad") && /0\/4 relays/.test(q(".chat-rel-text").textContent) && shown(q(".chat-banner"))
+        && /Disconnected from all relays/.test(q(".chat-banner").textContent) && composeOff(), "chat: all relays down shows the red banner and disables compose");
+      // f3. publish rejected everywhere: error badge + Retry; partially: warning badge only; both carry room_id
+      apply(st());
+      var mineId = "4".repeat(64);
+      sendReply = { id: mineId, seq: 9, relays: {}, relay_details: { "wss://r1.example": { status: "rejected", message: "blocked: spam" }, "wss://r2.example": { status: "rejected", message: "pow: difficulty 20 needed" } } };
+      await T.chat.send("buy the dip");
+      var sb = lastPost("/api/chat/send");
+      ok(sb && sb.scope === "room" && sb.room_id === GID && sb.content === "buy the dip" && !("peer" in sb), "chat: send posts the room's room_id");
+      T.chat.renderMessages([ev(mineId, "buy the dip", { pubkey: ME, created_at: 1764000003, seq: 9 })], {});
+      var mineRow = q('.chat-msg[data-id="' + mineId + '"]');
+      var rej = mineRow ? [].map.call(mineRow.querySelectorAll(".chat-reject.err"), function (b) { return b.textContent; }) : [];
+      ok(rej.some(function (t) { return /r1\.example/.test(t) && /blocked: spam/.test(t); }) && rej.some(function (t) { return /pow:/.test(t); })
+        && mineRow.querySelector(".chat-retry"), "chat: a publish every relay refused shows the NIP-01 reasons as error badges and a Retry button");
+      var partId = "5".repeat(64);
+      sendReply = { id: partId, seq: 10, relays: {}, relay_details: { "wss://r1.example": { status: "ok", message: "" }, "wss://r2.example": { status: "rejected", message: "rate-limited: slow down" } } };
+      await T.chat.send("second");
+      T.chat.renderMessages([ev(partId, "second", { pubkey: ME, created_at: 1764000004, seq: 10 })], {});
+      var partRow = q('.chat-msg[data-id="' + partId + '"]');
+      ok(partRow && partRow.querySelector(".chat-reject.warn") && /rate-limited:/.test(partRow.querySelector(".chat-reject.warn").textContent)
+        && !partRow.querySelector(".chat-retry") && !partRow.querySelector(".chat-reject.err"), "chat: a partly refused publish shows a warning badge, no Retry");
+      // f4. decrypt failure and deletion rows; the feed keeps going
+      T.chat.renderMessages([ev("6".repeat(64), "", { kind: 1059, tags: [["decrypt-failed"]], created_at: 1764000005 }),
+        ev("7".repeat(64), "", { deleted: true, created_at: 1764000006 }), ev("8".repeat(64), "after", { created_at: 1764000007 })], {});
+      var texts = [].map.call(drawer().querySelectorAll(".chat-msg .chat-text"), function (x) { return x.textContent; });
+      ok(texts.indexOf("Unable to decrypt message") >= 0 && texts.indexOf("Message deleted") >= 0 && texts.indexOf("after") >= 0, "chat: decrypt-failure and deleted rows read cleanly and the feed continues");
+
+      // g. join a room by name (its name stays text), close it: a closed chat is never fetched or entered
+      q(".chat-back").click();
+      await tick(10);
+      ok(T.chat.view().tab === "list" && row(GID), "chat: back returns to the chat list");
+      T.chat.setTab("settings");
+      await tick(10);
+      q(".chat-join-name").value = XSSNAME;
+      submit(q(".chat-join-name-form"));
+      await tick(30);
+      var jn = lastPost("/api/chat/rooms");
+      ok(jn && jn.action === "join_name" && jn.name === XSSNAME && row(NAMED) && row(NAMED).querySelector(".chat-row-label").textContent === XSSNAME
+        && drawer().querySelectorAll("img").length === 0 && window.__roomXss === undefined, "chat: Join by name adds the room; its name renders as text");
+      row(NAMED).querySelector(".chat-row-toggle").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/rooms")) === JSON.stringify({ action: "close", room_id: NAMED }) && row(NAMED).classList.contains("closed")
+        && row(NAMED).querySelector(".chat-row-toggle").textContent === "Closed" && row(NAMED).querySelector(".chat-row-toggle").classList.contains("is-closed"),
+        "chat: the switch posts {action: close} and the row then reads Closed");
+      ok(T.chat.openRoom(NAMED) === false && T.chat.view().tab === "list", "chat: a closed room cannot be entered programmatically");
+      T.chat.setTab("settings");
+      await tick(10);
+      var ns = row(NAMED).querySelector("select.chat-notify");
+      ns.value = "mentions";
+      ns.dispatchEvent(new Event("change"));
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/rooms")) === JSON.stringify({ action: "notify", room_id: NAMED, notify_closed: "mentions" })
+        && row(NAMED).querySelector("select.chat-notify").value === "mentions", "chat: the notify select posts {action: notify, room_id, notify_closed}");
+      ok(feedsFor(NAMED).length === 0, "chat: a closed chat issues no feed request");
+      T.chat.setTab("list");
+      await tick(10);
+      ok(row(NAMED).classList.contains("closed") && row(NAMED).querySelector(".chat-row-state").textContent === "closed" && !row(NAMED).querySelector(".chat-row-name").disabled,
+        "chat: a closed chat is marked closed in the Chats tab and stays clickable");
+      row(NAMED).querySelector(".chat-row-name").click();
+      await tick(40);
+      ok(JSON.stringify(lastPost("/api/chat/rooms")) === JSON.stringify({ action: "open", room_id: NAMED }) && T.chat.view().tab === "room" && T.chat.view().room_id === NAMED
+        && feedsFor(NAMED).length === 1, "chat: clicking a closed chat opens it and enters it");
+      q(".chat-back").click();
+      await tick(10);
+      T.chat.setTab("settings");
+      await tick(10);
+      // h. direct messages closed: no thread opens, nothing is fetched
+      row("dms").querySelector(".chat-row-toggle").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/settings")) === JSON.stringify({ dms_open: false }) && row("dms").querySelector(".chat-row-toggle").textContent === "Closed",
+        "chat: closing direct messages posts {dms_open: false}");
+      ok(T.chat.openThread(BOB) === false && !seen.some(function (s) { return /feed\?scope=dm/.test(s); }), "chat: closed direct messages open no thread and fetch nothing");
+      T.chat.setTab("settings");
+      await tick(10);
+      row("dms").querySelector(".chat-row-toggle").click();
+      await tick(30);
+      ok(JSON.stringify(lastPost("/api/chat/settings")) === JSON.stringify({ dms_open: true }) && row("dms").querySelector(".chat-row-toggle").textContent === "Open", "chat: the switch turns direct messages back on");
+      // h2. a named room can be deleted from Settings without leaving Settings
+      var askedDel = "", origConfirm = window.confirm;
+      window.confirm = function (m) { askedDel = String(m); return true; };
+      row(NAMED).querySelector(".chat-leave-delete").click();
+      await tick(30);
+      window.confirm = origConfirm;
+      ok(/delete its history/.test(askedDel) && JSON.stringify(lastPost("/api/chat/rooms")) === JSON.stringify({ action: "leave_delete", room_id: NAMED })
+        && T.chat.view().tab === "settings" && !row(NAMED) && row(GID), "chat: Delete in Settings confirms, posts leave_delete and drops the room while staying in Settings");
+
+      // i. private rooms: the invite code is shown once on create, fetched on demand in the room, and never kept
+      q(".chat-create-name").value = "Desk";
+      submit(q(".chat-create-form"));
+      await tick(40);
+      var acts = posts.filter(function (p) { return p.url === "/api/chat/rooms"; }).slice(-2).map(function (p) { return p.body.action; }).join(",");
+      ok(acts === "create_private,invite_code" && q(".chat-invite-code") && q(".chat-invite-code").textContent === INVITE && q(".chat-invite-copy"),
+        "chat: Create private room shows its invite code with Copy");
+      ok(row(PRIV) && row(PRIV).querySelector(".chat-row-kind").textContent === "private", "chat: the private room joins the list");
+      q(".chat-invite-done").click();
+      ok(drawer().innerHTML.indexOf(INVITE) < 0, "chat: Done removes the invite code from the page");
+      var ci = q(".chat-invite-input");
+      ok(ci && ci.type === "password", "chat: the invite code input is a password field");
+      ci.value = INVITE;
+      submit(q(".chat-join-invite-form"));
+      ok(ci.value === "", "chat: the invite code input is cleared on submit");
+      await tick(30);
+      ok(lastPost("/api/chat/rooms").action === "join_invite" && lastPost("/api/chat/rooms").code === INVITE && drawer().innerHTML.indexOf(INVITE) < 0,
+        "chat: Join with invite code posts the code and keeps it nowhere on the page");
+      ok(T.chat.openRoom(PRIV) === true && q(".chat-invite-btn") && q(".chat-leave") && q(".chat-leave-delete"), "chat: a private room offers Invite code, Leave and Leave and delete history");
+      q(".chat-invite-btn").click();
+      await tick(30);
+      ok(q(".chat-invite-room .chat-invite-code") && q(".chat-invite-room .chat-invite-code").textContent === INVITE, "chat: Invite code fetches and shows the code on demand");
+      q(".chat-back").click();
+      await tick(10);
+      ok(drawer().innerHTML.indexOf(INVITE) < 0, "chat: leaving the room panel removes the invite code from the page");
+      T.chat.openRoom(PRIV);
+      q(".chat-invite-btn").click();
+      await tick(30);
+      T.chat.close();
+      ok(drawer().innerHTML.indexOf(INVITE) < 0, "chat: closing the drawer removes the invite code from the page");
+      T.chat.open();
+      await tick(20);
+      var releaseInvite = null;                         // an answer that arrives after the drawer closed is dropped
+      inviteHold = new Promise(function (r) { releaseInvite = r; });
+      T.chat.openRoom(PRIV);
+      q(".chat-invite-btn").click();
+      T.chat.close();
+      releaseInvite();
+      await tick(30);
+      inviteHold = null;
+      ok(drawer().innerHTML.indexOf(INVITE) < 0, "chat: an invite code answering after the drawer closed is never rendered");
+      T.chat.open();
+      await tick(20);
+      T.chat.openRoom(PRIV);
+      await tick(10);
+      var asked = "";
+      window.confirm = function (m) { asked = String(m); return true; };
+      q(".chat-leave-delete").click();
+      await tick(30);
+      ok(/delete its history/.test(asked) && JSON.stringify(lastPost("/api/chat/rooms")) === JSON.stringify({ action: "leave_delete", room_id: PRIV })
+        && T.chat.view().tab === "list" && !row(PRIV), "chat: Leave and delete history confirms, posts leave_delete and drops the room from the list");
+      ok(!T.chat.rooms().filter(function (r) { return r.id === GID; })[0].removable && posts.every(function (p) { return !(p.body.room_id === GID && /^leave/.test(p.body.action || "")); }),
+        "chat: the global room is never left");
+
+      // j. badges: the top-bar total and per-chat counts come from status
+      apply(st({ rooms: [room(GID, "global", "global", { unread: 3, mentions: 1 })], unread: { room: 3, dm: 2 }, unread_mentions: 1 }));
+      await tick(10);
+      var badge = document.getElementById("chat-badge");
+      ok(badge.textContent === "5" && !badge.classList.contains("hidden") && badge.classList.contains("has-mention"), "chat: #chat-badge shows the total unread from status, with the mention colour");
+      ok(row(GID).querySelector(".chat-row-unread").textContent === "3" && row(GID).querySelector(".chat-mention-badge").textContent === "@1"
+        && q('.chat-tab[data-tab="list"] .chat-mention-badge'), "chat: a chat row shows its unread and @mention badges");
+
+      // k. identity missing / locked: compose off, onboarding / unlock shown
+      apply(st({ identity: null }));
+      ok(q(".chat-generate") && q(".chat-import") && shown(q(".chat-notice-block")) && composeOff(), "chat: no identity shows Generate / Import with the notice and compose disabled");
+      apply(st({ identity: { pubkey: ME, npub: "npub1test", name: "", locked: true, exists: true } }));
+      ok(q(".chat-unlock-btn") && q('.chat-unlock input[type="password"]') && composeOff(), "chat: a locked identity shows the unlock form with compose disabled");
+      ok(T.chat.peerHex("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6") === "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+        && T.chat.peerHex("B".repeat(64)) === BOB && T.chat.peerHex("npub1xyz") === "", "chat: start-DM accepts npub or 64-hex and rejects junk");
+      // l. settings: no moderator option and no profile "about"; the name note says where the name shows
+      apply(st());
+      T.chat.setTab("settings");
+      await tick(20);
+      ok(q(".chat-name-note") && /only to Libre Terminal users/.test(q(".chat-name-note").textContent) && !/moderator/i.test(q(".chat-settings").textContent)
+        && !qa(".chat-settings input").some(function (i) { return i.type === "checkbox" || /about/i.test(i.placeholder); }), "chat: Settings has a display name note and no moderator or About field");
+      q(".chat-name-input").value = "Trader";
+      q(".chat-name-save").click();
+      await tick(20);
+      ok(JSON.stringify(lastPost("/api/chat/identity")) === JSON.stringify({ action: "profile", name: "Trader" }), "chat: Save name posts the name only");
+      q(".chat-settings-save").click();
+      await tick(20);
+      var sp = lastPost("/api/chat/settings");
+      ok(sp && Array.isArray(sp.relays) && !("use_moderator" in sp) && "pow_min" in sp, "chat: Save settings posts relays and PoW, no moderator flag");
+      apply(st({ relays: [], relay_urls: ["wss://saved.example"], rooms: [room(GID, "global", "global", { open: false })], dms_open: false }));
+      T.chat.setTab("list");
+      await tick(10);
+      T.chat.setTab("settings");
+      await tick(20);
+      q(".chat-settings-save").click();
+      await tick(20);
+      ok(JSON.stringify(lastPost("/api/chat/settings").relays) === JSON.stringify(["wss://saved.example"]),
+        "chat: with every chat closed, Save settings keeps the saved relays (not the empty live list)");
+      ok(!shown(q(".chat-banner")), "chat: every chat closed is not shown as disconnected");
+      ok(JSON.stringify(T.S.state) === before && !seen.some(function (s) { return /\/api\/state/.test(s); }), "chat: using the drawer never touches S.state or saves");
+      ok(!seen.some(function (s) { return /wss?:|relay/i.test(s.split(" ")[1]) && !/^\/api\/chat\//.test(s.split(" ")[1]); }), "chat: no request outside /api/chat/* came from the drawer");
+    } finally {
+      T.chat.close();
+      T.chat.reset();
+      T.chat.applyState({ enabled: false, identity: null, relays: [] });   // aborts the stubbed long poll
+      T.request = origReq; T.openSecurity = keepOpenSec; window.confirm = keepConfirm;
+      if (keepStatus) T.chat.applyState(keepStatus);
+    }
+  })();
+
+  // ---- Shared cards in the chat: a tag opens only a card the server and this page both know; the rest is inert text.
+  await (async function () {
+    var origReq = T.request, keepStatus = T.chat.state(), keepSetGroup = T.setGroup, keepGen = T.S.generated;
+    var prevDash = T.S.cur && T.S.cur.id, prevTab = T.S.tabId, sent = [];
+    var ME = "a".repeat(64), BOB = "b".repeat(64), GID = "f0".repeat(32);
+    function resp(code, obj) { return Promise.resolve(new Response(JSON.stringify(obj), { status: code, headers: { "content-type": "application/json" } })); }
+    function tick(ms) { return new Promise(function (r) { setTimeout(r, ms || 0); }); }
+    function drawer() { return document.getElementById("chat-drawer"); }
+    function edited() { return T.S.cur ? T.S.cur.id + ":" + !!T.S.cur.edited + JSON.stringify((T.S.cur.tabs || []).map(function (t) { return !!t.edited; })) : ""; }
+    function ev(id, tags, cards, extra) { return Object.assign({ seq: 0, id: id, kind: 42, pubkey: BOB, created_at: 1765000000, scope: "room", peer: GID, reply_to: null, content: "see card", tags: tags, cards: cards, deleted: false }, extra || {}); }
+    var st = { enabled: true, identity: { pubkey: ME, npub: "npub1test", name: "me", locked: false, exists: true }, relays: [{ url: "wss://r1.example", state: "connected", connected: true, last_error: "" }],
+      rooms: [{ id: GID, kind: "global", name: "global", open: true, notify_closed: "none", removable: false, locked: false, unread: 0, mentions: 0 }], dms_open: true, dms_notify_closed: "none",
+      unread: { room: 0, dm: 0 }, unread_mentions: 0, cursor: 0, pow_min: 0, dm_relays: [] };
+    T.request = function (url, opts) {
+      url = String(url);
+      if (url.indexOf("/api/chat/") !== 0) return origReq(url, opts);
+      if (url === "/api/chat/status") return resp(200, st);
+      if (url.indexOf("/api/chat/feed") === 0 && /wait=25/.test(url)) {
+        return new Promise(function (res, rej) {
+          var s = opts && opts.signal;
+          if (s) s.addEventListener("abort", function () { var e = new Error("aborted"); e.name = "AbortError"; rej(e); });
+        });
+      }
+      if (url.indexOf("/api/chat/feed") === 0) return resp(200, { cursor: 0, events: [], profiles: {}, relays: st.relays, errors: [] });
+      if (url === "/api/chat/send") { sent.push(JSON.parse(opts.body)); return resp(200, { id: "f".repeat(64), seq: 1, relays: {}, relay_details: {} }); }
+      return resp(200, { threads: [] });
+    };
+    // a built-in dashboard (fixture) with a Symbol group: tab "one" holds a card in that group, tab "two" a plain card
+    var fxG = { name: "Symbol", paramName: "symbol", type: "symbol", value: "SPY" };
+    var fxOne = { id: "one", name: "One", items: [{ uid: "cc-0", widgetId: "x_chat_card_a", backend: "x", params: {}, groups: ["Symbol"], name: "Card A", x: 0, y: 0, w: 6, h: 6 },
+      { uid: "cc-1", widgetId: "x_chat_card_b", backend: "x", params: {}, groups: [], name: "Card B", x: 6, y: 0, w: 6, h: 6 }] };
+    var fxTwo = { id: "two", name: "Two", items: [{ uid: "cc-2", widgetId: "x_chat_card_c", backend: "x", params: {}, groups: [], name: "Card C", x: 0, y: 0, w: 6, h: 6 }] };
+    var fxDash = { id: "d:chat-cards-test", name: "Card Test", section: "overview", source: "app", groups: [fxG], tabs: [fxOne, fxTwo] };
+    T.S.generated = (keepGen || []).concat([fxDash]);
+    var pick = { d: fxDash, t: fxOne, it: fxOne.items[0], g: fxG }, other = fxTwo, plainIt = fxTwo.items[0];
+    function srv(dash, card, ticker, extra) { return Object.assign({ valid: true, dashboard_id: dash, dashboard_name: pick.d.name, tab_id: pick.t.id, tab_name: pick.t.name, card_id: card, title: "x", ticker: ticker || "", symbol_group: pick.g.name }, extra || {}); }
+    T.openDashboard(pick.d.id, other.id);                 // start elsewhere on the card's dashboard
+    await tick(20);
+    var stateBefore = JSON.stringify(T.S.state), editedBefore = edited();
+    var groupsSet = [];
+    T.setGroup = function (g, v) { groupsSet.push([g && g.name, v]); };
+    try {
+      T.chat.reset();
+      T.chat.applyState(st);
+      T.chat.open();
+      await tick(20);
+      ok(T.chat.openRoom(GID) === true && T.chat.view().room_id === GID, "chat cards: the global room opens from the list");
+      await tick(10);
+      var tkTag = ["lt-card", pick.d.id, pick.it.uid, "ZZQT.B"], bareTag = ["lt-card", pick.d.id, plainIt.uid];
+      ok(T.chat.resolveCard(tkTag, { cards: [srv(pick.d.id, pick.it.uid, "ZZQT.B")] }).tab_id === pick.t.id, "chat cards: resolveCard finds the card's tab in T.S.generated");
+      ok(T.chat.resolveCard(tkTag, { cards: [] }) === null && T.chat.resolveCard(tkTag, {}) === null, "chat cards: a card the server did not confirm does not resolve");
+      ok(T.chat.resolveCard(tkTag, { cards: [srv(pick.d.id, pick.it.uid, "OTHER")] }) === null, "chat cards: the server's ticker must match the tag's");
+      T.chat.renderMessages([
+        ev("1".repeat(64), [tkTag], [srv(pick.d.id, pick.it.uid, "ZZQT.B")], { created_at: 1765000001 }),
+        ev("2".repeat(64), [bareTag], [srv(pick.d.id, plainIt.uid, "")], { created_at: 1765000002 }),
+        ev("3".repeat(64), [["lt-card", "d:no-such-dash", pick.it.uid]], [srv("d:no-such-dash", pick.it.uid, "")], { created_at: 1765000003 }),
+        ev("4".repeat(64), [["lt-card", pick.d.id, "no-such-card-9"]], [{ valid: false, text: "Card: x" }], { created_at: 1765000004 }),
+        ev("5".repeat(64), [["lt-card", pick.d.id, pick.it.uid, '<img src=x onerror="window.__cardXss=1">']], [srv(pick.d.id, pick.it.uid, '<img src=x onerror="window.__cardXss=1">')], { created_at: 1765000005 }),
+        ev("6".repeat(64), [["lt-card", pick.d.id, pick.it.uid, "-BAD"]], [srv(pick.d.id, pick.it.uid, "-BAD")], { created_at: 1765000006 }),
+        ev("7".repeat(64), [["lt-card", pick.d.id, pick.it.uid, "AA PL"]], [srv(pick.d.id, pick.it.uid, "AA PL")], { created_at: 1765000007 })
+      ], {});
+      await tick(10);
+      function rowOf(c) { return drawer().querySelector('.chat-msg[data-id="' + c.repeat(64) + '"]'); }
+      var b1 = rowOf("1").querySelector(".chat-card-btn"), b2 = rowOf("2").querySelector(".chat-card-btn");
+      ok(b1 && b1.tagName === "BUTTON" && b1.type === "button" && b1.textContent.indexOf("Open: " + pick.d.name + " › ") === 0 && / \(\$ZZQT\.B\)$/.test(b1.textContent),
+        "chat cards: a valid card with a ticker renders an Open button naming dashboard, card and ticker");
+      ok(b2 && !/\(\$/.test(b2.textContent) && b2.textContent.indexOf("Open: " + pick.d.name + " › ") === 0, "chat cards: a valid card without a ticker renders an Open button");
+      ["3", "4", "5", "6", "7"].forEach(function (c) {
+        var r = rowOf(c), inert = r && r.querySelector(".chat-card");
+        ok(inert && inert.tagName === "DIV" && !r.querySelector(".chat-card-btn") && !r.querySelector(".chat-card button") && /^Card: /.test(inert.textContent),
+          "chat cards: message " + c + " (unknown dashboard / unknown card / bad ticker) renders as inert text, not a button");
+      });
+      ok(window.__cardXss === undefined && drawer().querySelectorAll("img").length === 0 && /<img src=x/.test(rowOf("5").querySelector(".chat-card").textContent),
+        "chat cards: an HTML ticker stays literal text (no <img>, no script)");
+      b1.click();
+      await tick(20);
+      ok(T.S.cur && T.S.cur.id === pick.d.id && T.S.tabId === pick.t.id, "chat cards: clicking opens the card's dashboard and tab");
+      ok(groupsSet.length === 1 && groupsSet[0][0] === pick.g.name && groupsSet[0][1] === "ZZQT.B", "chat cards: clicking sets the ticker on the dashboard's Symbol group");
+      groupsSet.length = 0;
+      rowOf("2").querySelector(".chat-card-btn").click();
+      await tick(20);
+      ok(T.S.cur.id === pick.d.id && T.S.tabId === other.id && groupsSet.length === 0, "chat cards: a card without a ticker opens its tab and leaves the groups alone");
+      ok(JSON.stringify(T.S.state) === stateBefore && edited() === editedBefore, "chat cards: opening a shared card changes no saved state and marks no tab edited");
+
+      // compose: + Card attaches a card of the open tab, the pill removes it, send carries it and then clears it
+      T.openDashboard(pick.d.id, pick.t.id);
+      await tick(20);
+      T.chat.open();
+      await tick(10);
+      var add = drawer().querySelector(".chat-card-add");
+      ok(add && add.tagName === "BUTTON" && !add.disabled, "chat cards: the compose bar has an enabled + Card button");
+      add.click();
+      var sel = drawer().querySelector(".chat-card-pick");
+      if (sel) { sel.value = pick.it.uid; sel.dispatchEvent(new Event("change")); }
+      var att = T.chat.attached(), pill = drawer().querySelector(".chat-attach");
+      var curSym = (T.S.cur.groups || []).filter(function (x) { return x.name === pick.g.name; })[0];
+      var wantTk = curSym && /^[A-Za-z0-9^][A-Za-z0-9.^=_-]{0,23}$/.test(String(curSym.value || "").toUpperCase()) ? String(curSym.value).toUpperCase() : "";
+      ok(att && att.dashboard_id === pick.d.id && att.card_id === pick.it.uid && att.ticker === wantTk && pill && pill.querySelector(".chat-attach-x"),
+        "chat cards: + Card attaches the chosen card of the open tab with its Symbol value, shown as a removable pill");
+      pill.querySelector(".chat-attach-x").click();
+      ok(T.chat.attached() === null && !drawer().querySelector(".chat-attach"), "chat cards: the pill's × removes the attachment");
+      add = drawer().querySelector(".chat-card-add");
+      add.click();
+      sel = drawer().querySelector(".chat-card-pick");
+      if (sel) { sel.value = pick.it.uid; sel.dispatchEvent(new Event("change")); }
+      await T.chat.send("have a look");
+      var last = sent[sent.length - 1];
+      ok(last && last.room_id === GID && last.card && last.card.dashboard_id === pick.d.id && last.card.card_id === pick.it.uid && (last.card.ticker || "") === wantTk,
+        "chat cards: send posts the attached card to /api/chat/send");
+      ok(T.chat.attached() === null, "chat cards: the attachment clears after a send");
+      await T.chat.send("no card now");
+      ok(sent.length === 2 && !("card" in sent[1]), "chat cards: the next message carries no card");
+      ok(JSON.stringify(T.S.state) === stateBefore && edited() === editedBefore, "chat cards: attaching and sending a card changes no saved state");
+    } finally {
+      T.setGroup = keepSetGroup;
+      T.chat.close();
+      T.chat.reset();
+      T.chat.applyState({ enabled: false, identity: null, relays: [] });
+      T.request = origReq;
+      if (keepStatus) T.chat.applyState(keepStatus);
+      T.S.generated = keepGen;
+      if (prevDash) T.openDashboard(prevDash, prevTab);
+    }
+  })();
+
+  // ---- Chat basics: local contacts and nicknames, look-alike warning, @mentions, local search and export.
+  // T.request is stubbed for the whole block (no chat call leaves the page); nothing here touches S.state or a tab.
+  await (async function () {
+    var origReq = T.request, keepStatus = T.chat.state(), keepCreate = URL.createObjectURL, keepRevoke = URL.revokeObjectURL;
+    var ME = "a".repeat(64), BOB = "b".repeat(64), EVE = "e".repeat(64), CAROL = "c".repeat(64), DAVE = "d".repeat(64), GID = "f0".repeat(32);
+    var XSS = '<img src=x onerror="window.__r2Xss=1">';
+    var seen = [], sent = [], posted = [], downloads = [];
+    var contactsNow = [{ pubkey: BOB, npub: "npub1bobtest", nickname: "Bob <b>B</b>", note: XSS + " met at a conference", updated_at: 1, profile_name: "bobby" }];
+    var st = { enabled: true, identity: { pubkey: ME, npub: "npub1test", name: "me", locked: false, exists: true }, relays: [{ url: "wss://r1.example", state: "connected", connected: true, last_error: "" }],
+      rooms: [gRoom()], dms_open: true, dms_notify_closed: "none", unread: { room: 0, dm: 0 }, unread_mentions: 0, cursor: 0, pow_min: 0, dm_relays: [] };
+    function gRoom(extra) { return Object.assign({ id: GID, kind: "global", name: "global", open: true, notify_closed: "none", removable: false, locked: false, unread: 0, mentions: 0 }, extra || {}); }
+    function resp(code, obj, headers) { return Promise.resolve(new Response(typeof obj === "string" ? obj : JSON.stringify(obj), { status: code, headers: headers || { "content-type": "application/json" } })); }
+    function tick(ms) { return new Promise(function (r) { setTimeout(r, ms || 0); }); }
+    function drawer() { return document.getElementById("chat-drawer"); }
+    function q(sel) { var d = drawer(); return d ? d.querySelector(sel) : null; }
+    function qa(sel) { var d = drawer(); return d ? [].slice.call(d.querySelectorAll(sel)) : []; }
+    function rowOf(c) { return q('.chat-msg[data-id="' + c.repeat(64) + '"]'); }
+    function tabBtn(t) { return q('.chat-tab[data-tab="' + t + '"]'); }
+    function key(el, k) { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); }
+    function edited() { return T.S.cur ? T.S.cur.id + ":" + !!T.S.cur.edited + JSON.stringify((T.S.cur.tabs || []).map(function (t) { return !!t.edited; })) : ""; }
+    function ev(id, content, extra) { return Object.assign({ seq: 0, id: id.repeat(64), kind: 42, pubkey: BOB, created_at: 1766000000, scope: "room", peer: GID, reply_to: null, content: content, tags: [], deleted: false }, extra || {}); }
+    var searchReply = { query: "<img", events: [ev("9", XSS + " found in history", { pubkey: DAVE, created_at: 1765000000 })], profiles: {}, contacts: {} };
+    function blockDownload(e) { var a = e.target; if (a && a.tagName === "A" && a.hasAttribute("download")) { downloads.push(a.download); e.preventDefault(); } }
+    T.request = function (url, opts) {
+      url = String(url); seen.push(((opts && opts.method) || "GET") + " " + url);
+      if (url.indexOf("/api/chat/") !== 0) return origReq(url, opts);
+      if (url === "/api/chat/status") return resp(200, st);
+      if (url.indexOf("/api/chat/feed") === 0 && /wait=25/.test(url)) {
+        return new Promise(function (res, rej) {
+          var s = opts && opts.signal;
+          if (s) s.addEventListener("abort", function () { var e = new Error("aborted"); e.name = "AbortError"; rej(e); });
+        });
+      }
+      if (url.indexOf("/api/chat/feed") === 0) return resp(200, { cursor: 0, events: [], profiles: {}, relays: st.relays, errors: [] });
+      if (url === "/api/chat/dms") return resp(200, { threads: [], decrypt_failed: 0 });
+      if (url === "/api/chat/contacts" && (!opts || !opts.method || opts.method === "GET")) return resp(200, { contacts: contactsNow });
+      if (url === "/api/chat/contacts") {
+        var b = JSON.parse(opts.body); posted.push(b);
+        contactsNow = contactsNow.filter(function (c) { return c.pubkey !== b.pubkey; });
+        if (b.action === "set") contactsNow.push({ pubkey: b.pubkey, npub: "npub1x", nickname: b.nickname, note: b.note || "", updated_at: 2, profile_name: "" });
+        return resp(200, { ok: true, contacts: contactsNow });
+      }
+      if (url.indexOf("/api/chat/search?") === 0) return resp(200, searchReply);
+      if (url.indexOf("/api/chat/export?") === 0) {
+        var fmt = /format=json/.test(url) ? "json" : "csv";
+        return resp(200, fmt === "csv" ? "timestamp,scope\n" : "{}", { "content-type": fmt === "csv" ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",
+          "content-disposition": 'attachment; filename="libre-terminal-chat-room.' + fmt + '"' });
+      }
+      if (url === "/api/chat/send") { sent.push(JSON.parse(opts.body)); return resp(200, { id: "f".repeat(64), seq: 1, relays: {}, relay_details: {} }); }
+      if (url === "/api/chat/read") { return resp(200, { ok: true, unread: { room: 0, dm: 0 }, unread_mentions: 0, rooms: [gRoom()] }); }
+      return resp(404, { detail: "Unknown chat route.", code: "not_found" });
+    };
+    URL.createObjectURL = function () { return "blob:chat-export-test"; };
+    URL.revokeObjectURL = function () {};
+    document.addEventListener("click", blockDownload, true);
+    var stateBefore = JSON.stringify(T.S.state), editedBefore = edited();
+    try {
+      T.chat.reset();
+      T.chat.applyState(st);
+      T.chat.open();
+      await tick(40);
+      T.chat.openRoom(GID);
+      await tick(20);
+      ok(seen.indexOf("GET /api/chat/contacts") >= 0 && T.chat.contacts()[BOB] && T.chat.contacts()[BOB].nickname === "Bob <b>B</b>", "chat r2: local contacts load from /api/chat/contacts");
+      ok(qa(".chat-tab").map(function (b) { return b.dataset.tab; }).join(",") === "list,contacts,settings", "chat r2: tabs are Chats, Contacts, Settings");
+
+      // a. a local nickname beats the key's own kind-0 name; a look-alike gets a warning badge
+      T.chat.renderMessages([ev("1", "hello from bob"), ev("2", "trust me, I am bob", { pubkey: EVE, created_at: 1766000001 }),
+        ev("3", "I am the owner", { pubkey: CAROL, created_at: 1766000002 })], (function () { var p = {}; p[BOB] = { name: "Mallory" }; p[EVE] = { name: " bob <B>b</B> " }; p[CAROL] = { name: "ME" }; return p; })());
+      await tick(10);
+      var a1 = rowOf("1").querySelector(".chat-author"), a2 = rowOf("2").querySelector(".chat-author");
+      ok(a1.textContent === "Bob <b>B</b>" && a1.classList.contains("contact") && /^Saved contact · bbbbbbbb/.test(a1.title) && !rowOf("1").querySelector(".chat-impersonation"),
+        "chat r2: a saved contact shows its local nickname (not its kind-0 name), marked as a contact");
+      var w2 = rowOf("2").querySelector(".chat-impersonation"), w3 = rowOf("3").querySelector(".chat-impersonation");
+      ok(a2.textContent === " bob <B>b</B> ".slice(0, 64) && !a2.classList.contains("contact") && w2 && w2.textContent === "unverified · eeeeeeee…" && /impersonation/.test(w2.title),
+        "chat r2: an unsaved key using a saved contact's nickname gets an 'unverified' warning");
+      ok(w3 && /^unverified · cccccccc/.test(w3.textContent), "chat r2: an unsaved key using the owner's own name gets the warning too");
+      ok(!drawer().querySelector(".chat-author b") && drawer().querySelectorAll("img").length === 0 && window.__r2Xss === undefined, "chat r2: HTML in nicknames and profile names stays text");
+      ok(rowOf("2").querySelector(".chat-act-contact") && rowOf("2").querySelector(".chat-act-dm"), "chat r2: room messages of others offer Contact and DM");
+
+      // b. Contacts tab: inert note, profile name, DM / Edit / Remove
+      tabBtn("contacts").click();
+      await tick(20);
+      var crow = q('.chat-contact[data-pubkey="' + BOB + '"]');
+      ok(crow && crow.querySelector(".chat-contact-name").textContent === "Bob <b>B</b>" && crow.querySelector(".chat-contact-notes").textContent.indexOf(XSS) === 0
+        && /profile: bobby/.test(crow.querySelector(".chat-contact-profile").textContent) && drawer().querySelectorAll("img").length === 0 && window.__r2Xss === undefined,
+        "chat r2: the Contacts tab lists the nickname, the note as inert text and the differing profile name");
+      crow.querySelector(".chat-contact-edit").click();
+      await tick(10);
+      ok(q(".chat-contact-key").value === BOB && q(".chat-contact-nick").value === "Bob <b>B</b>", "chat r2: Edit prefills the contact form");
+      q(".chat-contact-nick").value = "Robert";
+      q(".chat-contact-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      await tick(20);
+      ok(posted.length === 1 && posted[0].action === "set" && posted[0].pubkey === BOB && posted[0].nickname === "Robert"
+        && q('.chat-contact[data-pubkey="' + BOB + '"] .chat-contact-name').textContent === "Robert", "chat r2: saving the form posts the contact and redraws the list");
+      q(".chat-contact-key").value = "npub1junk";
+      q(".chat-contact-nick").value = "x";
+      q(".chat-contact-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      await tick(10);
+      ok(posted.length === 1 && /Not a valid npub/.test(q(".chat-note").textContent), "chat r2: a bad key is refused before any request");
+      q('.chat-contact[data-pubkey="' + BOB + '"] .chat-contact-dm').click();
+      await tick(20);
+      ok(T.chat.view().tab === "dms" && T.chat.view().peer === BOB && q(".chat-thread-bar .chat-thread-name").textContent === "Robert"
+        && seen.some(function (s) { return s.indexOf("GET /api/chat/feed?scope=dm&peer=" + BOB) === 0; }), "chat r2: DM on a contact opens that thread");
+
+      // c. @mention rendering
+      var frag = document.createElement("div");
+      frag.appendChild(T.chat.formatMessageNodes("hi @alice, mail foo@bar.com or see https://x.example/@bob ok"));
+      var ms = [].map.call(frag.querySelectorAll(".chat-mention"), function (x) { return x.textContent; });
+      ok(ms.join(",") === "@alice" && frag.querySelector(".chat-mention").tagName === "SPAN" && /foo@bar\.com/.test(frag.textContent)
+        && frag.querySelector('a[href="https://x.example/@bob"]'), "chat r2: @alice renders as .chat-mention; emails and URLs stay untouched");
+
+      // d. autocomplete: contacts first, then profiles; Enter inserts, send carries the key
+      T.chat.renderMessages([], (function () { var p = {}; p[CAROL] = { name: "roberta" }; p[ME] = { name: "me" }; return p; })());
+      var cands = T.chat.mentionCandidates("rob");
+      ok(cands.length >= 2 && cands[0].pubkey === BOB && cands[0].contact === true && cands.some(function (c) { return c.pubkey === CAROL && !c.contact; })
+        && !cands.some(function (c) { return c.pubkey === ME; }), "chat r2: mention candidates list contacts first, then profiles, never the owner");
+      T.chat.openRoom(GID);
+      await tick(20);
+      var ta = q(".chat-compose textarea");
+      ta.focus();
+      ta.value = "hey @rob"; ta.setSelectionRange(ta.value.length, ta.value.length);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      var menu = q(".chat-mention-menu");
+      ok(menu && !menu.classList.contains("hidden") && menu.querySelectorAll(".chat-mention-item").length >= 2
+        && menu.querySelector(".chat-mention-item.on .chat-mention-label").textContent === "Robert", "chat r2: typing @rob opens the mention menu with the contact first");
+      key(ta, "ArrowDown"); key(ta, "ArrowUp"); key(ta, "Enter");
+      ok(ta.value === "hey @Robert " && menu.classList.contains("hidden") && sent.length === 0, "chat r2: Enter inserts @handle and does not send");
+      ta.value += "look at this"; ta.dispatchEvent(new Event("input", { bubbles: true }));
+      await T.chat.send();
+      var last = sent[sent.length - 1];
+      ok(last && last.content === "hey @Robert look at this" && JSON.stringify(last.mentions) === JSON.stringify([BOB]), "chat r2: send carries mentions: [pubkey] for a picked @handle");
+      ta = q(".chat-compose textarea");
+      ta.value = "@ro"; ta.setSelectionRange(3, 3); ta.dispatchEvent(new Event("input", { bubbles: true }));
+      ok(!q(".chat-mention-menu").classList.contains("hidden"), "chat r2: the menu opens again");
+      key(ta, "Escape");
+      ok(q(".chat-mention-menu").classList.contains("hidden") && T.chat.isOpen(), "chat r2: Escape closes the menu, not the drawer");
+      ta.value = ""; ta.dispatchEvent(new Event("input", { bubbles: true }));
+      await T.chat.send("plain words");
+      ok(!("mentions" in sent[sent.length - 1]), "chat r2: a message without picked mentions carries none");
+
+      // e. an incoming mention while elsewhere: the server's counts raise the @ badge on the Chats tab and the room's row;
+      // the message is highlighted in the room and entering it clears the badges
+      tabBtn("contacts").click();
+      await tick(10);
+      T.chat.renderMessages([ev("4", "ping", { tags: [["p", ME, ""]], created_at: 1766000004 }), ev("5", "my own @me", { pubkey: ME, tags: [["p", ME, ""]], created_at: 1766000005 })], {});
+      T.chat.applyState(Object.assign({}, st, { rooms: [gRoom({ unread: 1, mentions: 1 })], unread: { room: 1, dm: 0 }, unread_mentions: 1 }));
+      await tick(10);
+      var mb = q('.chat-tab[data-tab="list"] .chat-mention-badge');
+      ok(T.chat.unreadMentions() === 1 && mb && mb.textContent === "@1" && document.getElementById("chat-badge").classList.contains("has-mention"),
+        "chat r2: an unread mention raises the @ badge on the Chats tab");
+      tabBtn("list").click();
+      await tick(10);
+      var rmb = q('.chat-row[data-chat="' + GID + '"] .chat-mention-badge');
+      ok(rmb && rmb.textContent === "@1", "chat r2: the room's row shows its @ badge");
+      q('.chat-row[data-chat="' + GID + '"] .chat-row-name').click();
+      await tick(20);
+      ok(rowOf("4").classList.contains("mentioned") && !rowOf("5").classList.contains("mentioned") && !rowOf("1").classList.contains("mentioned"),
+        "chat r2: the mention is highlighted; own messages and others are not");
+      ok(T.chat.unreadMentions() === 0 && !q(".chat-mention-badge") && !document.getElementById("chat-badge").classList.contains("has-mention"), "chat r2: opening the room clears the @ badge");
+
+      // f. local search: inert results, Clear back to the live feed
+      var si = q(".chat-search");
+      ok(si && q(".chat-toolbar") && q(".chat-toolbar").nextElementSibling === q(".chat-list") && qa(".chat-export-btn").length === 2, "chat r2: the room has a search and export toolbar above the list");
+      si.value = "<img";
+      key(si, "Enter");
+      await tick(20);
+      ok(seen.indexOf("GET /api/chat/search?q=%3Cimg&scope=room&room_id=" + GID) >= 0, "chat r2: search queries /api/chat/search with the room scope and room_id");
+      ok(/^1 local match/.test(q(".chat-search-banner").textContent) && rowOf("9") && rowOf("9").querySelector(".chat-text").textContent.indexOf(XSS) === 0
+        && !rowOf("1") && drawer().querySelectorAll("img").length === 0 && window.__r2Xss === undefined, "chat r2: search results render as inert text with a count banner");
+      q(".chat-search-banner .chat-search-clear").click();
+      await tick(10);
+      ok(!q(".chat-search-banner") && rowOf("1") && !rowOf("9") && T.chat.searchResults() === null && q(".chat-search").value === "", "chat r2: Clear returns to the live feed");
+
+      // g. export buttons download through /api/chat/export
+      qa(".chat-export-btn")[0].click();
+      await tick(30);
+      qa(".chat-export-btn")[1].click();
+      await tick(30);
+      ok(seen.indexOf("GET /api/chat/export?format=csv&scope=room&room_id=" + GID) >= 0 && seen.indexOf("GET /api/chat/export?format=json&scope=room&room_id=" + GID) >= 0,
+        "chat r2: CSV and JSON buttons request /api/chat/export for the room");
+      ok(downloads.join(",") === "libre-terminal-chat-room.csv,libre-terminal-chat-room.json", "chat r2: the exports are saved under the server's file names (got " + downloads.join(",") + ")");
+      T.chat.openThread(BOB);
+      await tick(20);
+      ok(q(".chat-toolbar .chat-search") && qa(".chat-export-btn").length === 2, "chat r2: a DM thread has the toolbar too");
+      qa(".chat-export-btn")[0].click();
+      await tick(30);
+      ok(seen.indexOf("GET /api/chat/export?format=csv&scope=dm&peer=" + BOB) >= 0, "chat r2: a thread exports its own messages only");
+
+      ok(JSON.stringify(T.S.state) === stateBefore && edited() === editedBefore && !seen.some(function (s) { return /\/api\/state/.test(s); }),
+        "chat r2: contacts, mentions, search and export leave S.state untouched and mark no tab edited");
+    } finally {
+      document.removeEventListener("click", blockDownload, true);
+      URL.createObjectURL = keepCreate; URL.revokeObjectURL = keepRevoke;
+      T.chat.close();
+      T.chat.reset();
+      T.chat.applyState({ enabled: false, identity: null, relays: [] });
+      T.request = origReq;
+      if (keepStatus) T.chat.applyState(keepStatus);
+    }
+  })();
+
   console.log("frontend checks: " + n + " passed");
   return n;
 })(window.T);

@@ -8,7 +8,7 @@ Two local processes by default, plus an optional third (legacy) backend with `--
 
 | Piece | Default port | What it is |
 |---|---|---|
-| Terminal UI | 6950 | `terminal/server.py` (standard library only) serves the page in `terminal/static/` (plain HTML, CSS and JavaScript, no build step), the built dashboards, saved state and the views the terminal computes itself (`/x/*`). |
+| Terminal UI | 6950 | `terminal/server.py` (standard library only) serves the page in `terminal/static/` (plain HTML, CSS and JavaScript, no build step), the built dashboards, saved state and the views the terminal computes itself (`/x/*`). Once the opt-in Libre Chat is enabled it also hosts `terminal/chat/` (one outbound `wss://` connection per Nostr relay); while it is off it opens no relay connection. |
 | Data backend V5 | 6900 | OpenBB Platform 5.0 in `.venv-v5`, the default backend. |
 | Legacy backend V4 *(opt-in)* | 6901 | OpenBB 4.7 in `.venv-v4`, kept for sources V5 dropped (FMP, EconDB, Finviz, Intrinio, Polygon, Tiingo and others). Opt-in with `install --with-v4` and `start --with-v4`. `--skip-v4` forces V5-only, even with `--with-v4`. |
 
@@ -38,7 +38,8 @@ scripts/health_check.py      paced live card health runner -> local/notes/health
 scripts/gate.py              release gate G1-G5 (launcher.py gate) -> local/notes/gates-YYYY-MM-DD.json
 scripts/probe.py             stdlib live probe of a running terminal: status counts, p50/p95 latency, envelope checks per view
 scripts/tests/               offline checks (run_all.py is the parallel entry point), frontend_checks.js / viewing_checks.js (browser),
-                             _browser.py (headless runner), _fixtures.py + fixtures/ (fault injection and canned answers)
+                             _browser.py (headless runner), _fixtures.py + fixtures/ (fault injection and canned answers),
+                             nostr_fake_relay.py (in-process ws://127.0.0.1 Nostr relay for the chat tests)
 terminal/server.py           UI server: static page, dashboards, saved state, service status and restart, /x/* views (see UI server)
 terminal/mcp_server.py       stdlib local MCP stdio server and CLI query helpers wrapping audited /x/* views
 terminal/version.py          release version constant (VERSION) shared by server.py, /api/config and project_check.py
@@ -64,12 +65,13 @@ terminal/option_math.py      implied volatility and Greeks for substitute option
 terminal/redact.py           strips key material from logs and error text
 terminal/extra_origins.py    the optional TERMINAL_EXTRA_ORIGINS list (trusted desktop clients), read by both guards
 terminal/local_paths.py      where local/ is and what goes in it (the only place those paths are defined)
+terminal/chat/               Libre Chat, the opt-in Nostr chat (crypto, events, relay, room, dm, moderation, cards, store, service, http_api; see UI server)
 terminal/health.json         data functions broken upstream (shown in Data Explorers > Data status)
 terminal/static/             request.js (T.request: the only fetch() caller, bounded waits; T.httpError and
                              T.renderError: one error renderer keyed on error.kind; T.asOfText), app.js (layout,
                              state, routing, startup), widgets.js (cards, errors, sources; every card footer shows
                              sources, data as-of, status and notes from the envelope), table.js, statements.js
-                             (financial statements), grid.js, controls.js, md.js, securities.js (search), app.css
+                             (financial statements), grid.js, controls.js, md.js, securities.js (search), chat.js (opt-in chat drawer), app.css
 config/                      key template, lock files (requirements-v5/v4), MCP example
 ruff.toml                    static bug-check configuration for terminal/ and scripts/
 ```
@@ -163,6 +165,7 @@ Standard library only. It serves the page and its static files, the built dashbo
 | `GET /vendor/plotly.min.js` | The Plotly bundle from the installed `plotly` package |
 | `POST /api/services/restart` | Optional JSON body `{"target": "backends"}`, or `"v5"` / `"v4"`. Answers `202` at once, resets the composite runtime caches, runs `launcher.py restart` in the background and warms the views afterwards. The top-bar **Restart** button (`#btn-restart`) calls it. |
 | `POST /api/clientlog` | A card reports an error; it is written to `local/logs/ui.log` under a reference code |
+| `GET`/`POST /api/chat/*` | Opt-in Libre Chat (status, long-poll feed, DM threads, enable, identity, rooms, send, delete, mute, settings, read, local contacts, local history search, CSV/JSON export with `Cache-Control: no-store`). Same origin only (never extra origins), never takes a `/x/*` slot, `HEAD`/`OPTIONS` return 405, 16 KiB body cap, max 4 concurrent long-pollers; `terminal/chat/` is imported only after `POST /api/chat/enable` in the running process |
 
 Static files and the vendor bundle answer with an ETag (`304` when unchanged). `/api/state`, `/api/dashboards` and eligible text responses are gzip-compressed when the browser accepts gzip.
 
@@ -174,6 +177,22 @@ Static files and the vendor bundle answer with an ETag (`304` when unchanged). `
 - **Content-Security-Policy on the page** (`content_security_policy()` in `server.py`): scripts and styles only from the page's own origin (Plotly is served from `/vendor`), data only from the two local backends, frames from those backends, https pages (provider widgets, SEC documents) and `blob:` (PDFs). Plugins (`object-src`) and base URLs are disabled, and the page can be framed only by its own origin.
 - **Response headers:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-cache` by default, so the browser always revalidates.
 - **Cache cleanup.** A daemon thread runs `local_paths.prune_local()` every 24 hours. It removes cache files untouched for 30 days (backend entries after 14 days) and freeze dumps after 14 days, then trims `local/cache/` to 150 MB, oldest first.
+
+### Libre Chat: opt-in Nostr chat (`terminal/chat/`)
+
+- **Off at every launch.** `enabled` is never saved: `server.py` answers `/api/chat/status` as disabled and imports `terminal/chat/` only after `POST /api/chat/enable` in the running process, so a user who never enables chat never opens a relay connection.
+- **Chats are open or closed.** Settings keep `rooms: [{id, kind, name, open, notify_closed}]` plus `dms_open` and `dms_notify_closed`. The global room is always listed and cannot be left, only closed; added rooms can be closed or left. A closed chat with `notify_closed: "none"` has no relay subscription at all (no REQ, nothing stored, no unread count, and closed DMs publish no `kind:10050`); `"mentions"` or `"all"` keeps the subscription in the background and raises the unread count for mentions only or for every message. Reopening resubscribes from the stored cursor.
+- `crypto.py`: BIP-340 Schnorr sign/verify, NIP-01 serialization/IDs, NIP-44 v2 encrypt/decrypt, NIP-19 bech32 entities, and NIP-49 `ncryptsec` (scrypt + HChaCha20 + ChaCha20-Poly1305) using installed `cryptography` + stdlib only (no new dependencies).
+- `events.py`: builders (no `client` tag), strict untrusted event validation (`validate_event`), and relay URL allow-listing (`wss://` only unless `TERMINAL_CHAT_ALLOW_LOCAL_WS=1` for local test relays).
+- `relay.py`: one daemon thread per relay (`websockets.sync.client`), exponential backoff, publish ack tracking, and NIP-42 `AUTH` sent only after an `auth-required:` refusal.
+- `room.py`: closed rooms. The global room and named rooms derive their key (HKDF-SHA256) from the public `ROOM_SEED` and the room slug; a private room derives it from `ROOM_SEED` plus a random 32-byte secret (`libre-terminal/private-room/v1`), shared as an `ltroom1…` invite code (bech32, TLV secret + name). The room ID is the room key's public key (`GLOBAL_CHANNEL_ID` for `global`; there is no `kind:40`). Every room event (`kind:42` message, `kind:5` deletion) is an inner event signed by its author with an explicit `root` tag for its room, encrypted with NIP-44 v2 to the room key, and carried by an outer `kind:42` tagged only with the room ID and signed by a one-time key derived from the author key and the inner ID. Unwrapping checks the outer event (16 KiB cap), decrypts, validates the inner event (2,000-byte text cap), the same room and an outer / inner time gap of at most 300 s. A deletion is a wrapped `kind:5` plus a clear `kind:5` of the outer event (empty reason) signed by the same one-time key.
+- `dm.py`: NIP-17/59 gift-wrapped DMs (`kind:1059` with the recipient's real `p` tag, so NIP-42-gated inbox relays still serve them; no NIP-04). Both NIP-44 layers (seal and wrap) use `HKDF-Expand(HKDF-Extract(ROOM_SEED, conversation key), "libre-terminal/dm/v1")`, so other Nostr apps can neither read Libre Terminal DMs nor send ones it accepts; such wraps fail to decrypt and are only counted.
+- **No public profile, no moderator.** Nothing publishes `kind:0`, `kind:43`, `kind:44` or `kind:10000`. The display name rides inside each inner room event and DM rumor as `["name", …]` (newest signed value per author wins). Mutes (`moderation.py`: user, message, word) are local only, next to the sliding-window flood cap, the pre-decrypt cap and the optional NIP-13 PoW filter.
+- `store.py`: `local/chat/` persistence (`SQLite` WAL with per-room retention caps, atomic `settings.json`), the identity (DPAPI on Windows, `0600` NIP-49 elsewhere), private-room secrets sealed at rest (DPAPI on Windows, otherwise under a key derived from the identity, so they open only while it is unlocked), the local `contacts` table (nicknames and notes, never published), and parameterized local search (`LIKE ... ESCAPE`) and export queries over non-deleted messages. Old pre-release settings (`enabled`, `use_moderator`, `moderator_pubkey`) migrate to the global room open and DMs open.
+- `cards.py`: `lt-card` validation against `local/dashboards.json`.
+- `service.py`, `http_api.py`, `static/chat.js`: `ChatService` orchestration with `Condition`-backed long-poll, the HTTP route adapter (its module docstring is the route contract), and the DOM-safe drawer (`textContent` only, no auto-loaded remote images), which opens on the chat list rather than inside a room. Live wraps and gift wraps pass a 60-per-second pre-decrypt cap per room (backfill before EOSE is exempt); inner IDs and DM rumor IDs are de-duplicated before the per-author flood cap is charged, which follows the inner author (room) or the seal author (DMs), not the one-time key. Gift wraps that do not decrypt store no row and log nothing: they only increment `dm_decrypt_failed`.
+- **Secrets.** Identity secret keys and room secrets are registered with `redact.register_secret()` at once; `redact.py` also masks `nsec1…`, `ncryptsec1…` and `ltroom1…`, and `scripts/project_check.py` flags them in publishable files. A private room's invite code is returned only by `POST /api/chat/rooms {"action": "invite_code"}` (`Cache-Control: no-store`).
+- Contacts, mentions, search and export: a local nickname (`/api/chat/contacts`) always overrides the name a key sends, and the drawer flags an unsaved key whose name matches a saved nickname or the owner's own name. `@mentions` add NIP-01 `["p", pubkey, ""]` tags (at most 16, inside the room wrap or DM rumor); unread mentions count room messages of others tagging the owner, muted and deleted ones excluded. `/api/chat/search` and `/api/chat/export` read only the local store per room or DM thread, filter muted and deleted rows, and export safe fields only (`timestamp, scope, peer, id, pubkey, author_nickname, author_name, reply_to, content, cards`); CSV cells starting with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`, and downloads are `Cache-Control: no-store` attachments.
 
 ## Saved state (`local/state/state.json`)
 
@@ -282,7 +301,7 @@ Applied in memory at start; no installed file is modified.
 Examples use `python` for the environment's interpreter: `.venv-v5\Scripts\python.exe` on Windows, `.venv-v5/bin/python` elsewhere.
 
 ```
-python scripts/launcher.py test [pattern...] [--fast]  # parallel offline checks over 70 files (~30 s; --fast skips the 3 browser suites)
+python scripts/launcher.py test [pattern...] [--fast]  # parallel offline checks over 84 files (~50 s; --fast skips the 3 browser suites)
 python scripts/launcher.py check                       # BOM/LF/CRLF, AST/JSON, ruff, hygiene/secrets, offline sources, state, notes
 python scripts/launcher.py snapshot [--label NAME]     # zip publishable tree to local/snapshots/ (skips if unchanged)
 python scripts/launcher.py diff [--stat]               # diff working tree against the latest snapshot
@@ -337,8 +356,8 @@ for canned answers; `fixture(provider, name)` for the sanitized JSON in `scripts
 single outbound seam `composite._transport` (used by `http_json` and `_download`), so a test needs no knowledge of a
 module's internals. `http_json` turns NaN/Infinity into None and a non-JSON body into a transient `CompositeError`.
 
-A full `test` run reports **6,655 checks across 70 test files**, all passing. The browser suites are `test_frontend.py`
-(366 checks in `frontend_checks.js`), `test_viewing.py` and `test_legend_change.py`. The browser checks are skipped with a notice when no headless Edge or Chrome is installed.
+A full `test` run reports **9,661 checks across 84 test files**, all passing. The browser suites are `test_frontend.py`
+(875 checks in `frontend_checks.js`), `test_viewing.py` and `test_legend_change.py`. The browser checks are skipped with a notice when no headless Edge or Chrome is installed.
 Each `test_*.py` runs in its own process with a temporary `local/` folder cleaned up at exit:
 
 | File | Covers |
@@ -363,7 +382,7 @@ Each `test_*.py` runs in its own process with a temporary `local/` folder cleane
 | `test_gate.py` | Release gate: G1 record and tolerance math, log scan, live G4 probes against an in-process server, exit rule, evidence file |
 | `test_harness.py` | Every fault kind through the outbound seam, fixtures, probe CLI and envelope rules |
 | `test_health.py`, `test_workflow.py` | Health runner and redaction, publishable manifest, snapshots, EOL/BOM/hygiene checks |
-| `test_frontend.py` | Runs `frontend_checks.js` (366 browser checks) headless against a temporary UI server |
+| `test_frontend.py` | Runs `frontend_checks.js` (875 browser checks) headless against a temporary UI server |
 | `test_viewing.py` | Every tab of every built-in dashboard in headless Edge: ticker, source, column and range picks leave the saved layout and edited flags unchanged |
 | `test_asof.py`, `test_asof_equity.py`, `test_asof_markets.py`, `test_asof_other.py`, `test_asof_rates.py` | Every `/x` route dates its answer by the newest data point it used (hand-built US and non-US inputs) or declares why it is undated |
 | `test_num.py` | Numeric boundary: finite or None, plausibility bands blank with a note, notes survive caches, strict mode rejects NaN/Inf |
@@ -371,18 +390,28 @@ Each `test_*.py` runs in its own process with a temporary `local/` folder cleane
 | `test_budget.py` | One route budget table for server and browser, request deadlines cut outbound calls, no unbounded backend wait |
 | `test_coverage.py`, `test_country_monitor.py` | Declared route coverage (global / U.S. only / closed set) with offline cases; Country Monitor periods and partial answers |
 | `test_day_change.py`, `test_legend_change.py` | Day change from the previous close in quotes and the chart legend (Xetra and NYSE, hand-worked values; the legend in a headless browser) |
+| `test_demo.py` | Interactive web preview under `docs/`: relative assets, static mirror identical to `terminal/static/`, frozen packs and frames, headless page load |
+| `test_mcp_cli.py` | Local MCP server and `launcher.py query` / `mcp` against a real UI server with offline view fakes |
+| `test_uid_moves.py` | Card ids across releases: every card of the last release keeps its id or is listed in `MOVED_UIDS` |
+| `test_chat_crypto.py` | Chat crypto against official vectors: BIP-340 Schnorr, NIP-44 v2, NIP-19, NIP-49 (`fixtures/nostr/`) |
+| `test_chat_service.py`, `test_chat_room.py`, `test_chat_dm.py` | Event validation, relay URL guard, identity store, retention caps, reconnects and NIP-42 AUTH, closed room wraps and deletions, NIP-17/59 DMs, flood and decrypt-failure guards (fake relay, no outside network) |
+| `test_chat_rooms.py` | Off at launch, open / closed chats and notify-while-closed subscriptions, global room cannot be left, named and private rooms, invite codes, Libre-Terminal-only DMs, no public profile, settings migration |
+| `test_chat_guards.py` | Untrusted-relay and race guards: inbox lists only on their own subscription, no writes after close / leave, wraps received while locked kept for unlock, caps without EOSE, room secrets re-sealed on key change and never overwritten when unreadable |
+| `test_chat_moderation.py`, `test_chat_cards.py`, `test_chat_ib.py` | Local mutes, rate limits, flood caps, PoW; `lt-card` validation; contacts, mentions, local search and CSV/JSON export |
+| `test_chat_http.py` | `/api/chat/*`: no import while disabled, Host/Origin guards, HEAD/OPTIONS refusals, 16 KiB body cap, no `/x/*` slot, long-poll cap, no secret key in any answer or log |
 | `test_install_guard.py`, `test_logs.py`, `test_lifecycle.py`, `test_updater.py` | Install path guard (MAX_PATH), log rotation while running, live lifecycle faults on an isolated instance (`--live`), GitHub auto-updater & Start.cmd self-replacement |
 
 `frontend_checks.js` holds the browser-side checks (redaction, error classifier, relative dates, CSV formula
 escaping, v4 per-card override diff/merge/migration, market routing, column formats, statements, view preferences,
-request slot queuing). `test_frontend.py` runs it headless; it can also be pasted into the developer console of an
+request slot queuing, chat drawer rendering and DOM safety). `test_frontend.py` runs it headless; it can also be pasted into the developer console of an
 open Libre Terminal page.
 
 ## Conventions
 
 - **Dependencies:** Server and launcher code (`terminal/server.py`, `scripts/launcher.py`, `scripts/health_check.py`,
   `scripts/project_check.py`, `scripts/gate.py`, `scripts/probe.py`) stay standard-library only. Overall, no dependency beyond what `.venv-v5` already installs
-  (such as Plotly's JS bundle, `xlrd`, and `ruff` for checks) and no front-end build step.
+  (such as Plotly's JS bundle, `xlrd`, and `ruff` for checks) and no front-end build step. Libre Chat
+  (`terminal/chat/`) uses the already-installed `cryptography` and `websockets` packages and is imported lazily, only once enabled.
 - **Frozen OpenBB policy:** `config/requirements-*.lock.txt` stay pinned; OpenBB packages are treated as a frozen
   catalogue. Critical-path views get thin, tested fetchers under `terminal/`, while broken long-tail OpenBB endpoints
   are parked in `terminal/health.json` rather than growing `scripts/run_backend.py`.
@@ -390,6 +419,7 @@ open Libre Terminal page.
   patchable globals through `C.<name>` at runtime, so offline tests can monkey-patch `composite` attributes directly.
 - **Encoding & line endings:** Files are UTF-8 without BOM. `.py`, `.js`, `.css`, `.html`, `.json`, `.md`, `.sh`,
   `.toml`, `.in`, `.env`, `.txt` use LF; `.cmd` and `.ps1` use CRLF (enforced by `.gitattributes` and `launcher.py check`).
+  `.csv` test fixtures are LF through `.gitattributes`, so their recorded SHA-256 matches on every checkout.
 - **Runtime isolation:** Never write outside `local/` at run time; never commit `local/` (git-ignored).
 - **Restart scope:** After editing `terminal/*.py`, run `launcher.py restart ui` (~2 s); after editing `scripts/run_backend.py`,
   run `launcher.py restart backends` (or `stop` then `start`).

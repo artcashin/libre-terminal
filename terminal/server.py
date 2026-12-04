@@ -420,6 +420,33 @@ def log(msg: str):
 EXTRA_ORIGINS = extra_origins.from_env(log)
 EXTRA_READ_METHODS = ("GET",)         # HEAD on /x/* answers 405, so it is not offered
 
+# Opt-in Libre Chat over Nostr (/api/chat/*): this page only, never a view slot. The chat is off at every launch:
+# terminal/chat is imported only after POST /api/chat/enable {"enabled": true} in this server process.
+CHAT_MAX_BODY = 16 * 1024
+_chat_api = None
+_chat_lock = threading.Lock()
+
+
+def _chat_disabled_status() -> dict:
+    return {"enabled": False, "identity": None, "rooms": [], "dms_open": False, "dms_notify_closed": "none",
+            "relays": [], "relay_urls": [], "unread": {"room": 0, "dm": 0}, "unread_mentions": 0, "cursor": 0, "pow_min": 0,
+            "dm_relays": [], "dm_decrypt_failed": 0}
+
+
+def _load_chat_api():
+    global _chat_api
+    with _chat_lock:
+        if _chat_api is None:
+            from chat import http_api  # noqa: PLC0415
+            _chat_api = http_api
+        return _chat_api
+
+
+def shutdown_chat() -> None:
+    """Wake every chat long-poll and close relay connections (no-op when the chat was never loaded)."""
+    if _chat_api is not None:
+        _chat_api.shutdown()
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"TerminalUI/{VERSION}"
@@ -612,6 +639,42 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _chat_reply(self, code: int, obj: dict, headers: dict | None = None):
+        if code < 400 and isinstance(obj, (bytes, bytearray)):     # a download (chat history export)
+            h = dict(headers or {})
+            ctype = h.pop("Content-Type", "application/octet-stream")
+            h.pop("Cache-Control", None)
+            return self._send(code, bytes(obj), ctype, cache="no-store", headers=h)
+        obj = contract.with_error(code, obj) if code >= 400 else obj
+        self._send(code, self._dumps_strict(obj), "application/json; charset=utf-8", cache="no-store", headers=headers)
+
+    def _chat(self, path: str):
+        """/api/chat/*: this page only (never an extra origin, never a view slot). Called after _guard()."""
+        if not self._same_origin():
+            return self._chat_reply(403, {"detail": "cross-origin request refused", "code": "forbidden"})
+        body = None
+        if self.command == "POST":
+            body = self._body(CHAT_MAX_BODY)
+            if body is None:
+                self.close_connection = True
+                return self._chat_reply(413, {"detail": "Request body too large.", "code": "too_large"})
+        if _chat_api is None:
+            if (self.command, path) == ("GET", "/api/chat/status"):
+                return self._chat_reply(200, _chat_disabled_status())
+            if (self.command, path) != ("POST", "/api/chat/enable"):
+                return self._chat_reply(409, {"detail": "Chat is disabled.", "code": "disabled"})
+            try:
+                wanted = json.loads(body.decode("utf-8")).get("enabled")
+            except (ValueError, UnicodeDecodeError, AttributeError):
+                wanted = None
+            if not isinstance(wanted, bool):
+                return self._chat_reply(400, {"detail": "enabled must be true or false.", "code": "bad_request"})
+            if not wanted:
+                return self._chat_reply(200, _chat_disabled_status())
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        code, obj, headers = _load_chat_api().handle(self.command, path, query, body, log=log)
+        return self._chat_reply(code, obj, headers)
+
     # ---- routes --------------------------------------------------------
     def do_OPTIONS(self):
         """Only a preflight from an extra origin for a read (/widgets.json, /x/*) is answered; writes stay refused."""
@@ -633,6 +696,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return None
         path = self.path.split("?", 1)[0]
+        if path.startswith("/api/chat/"):
+            return self._chat(path)
         if path in ("/", "/index.html"):
             return self._file(STATIC / "index.html", headers={"Content-Security-Policy": content_security_policy()})
         if path == "/api/config":
@@ -698,7 +763,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         """HEAD never runs a view (it would compute a whole answer to throw it away); other paths answer as GET."""
-        if self.path.split("?", 1)[0].startswith("/x/"):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/api/chat/"):
+            if not self._guard():
+                return None
+            return self._chat_reply(405, {"detail": "HEAD is not supported for chat; use GET.", "code": "method_not_allowed"},
+                                    headers={"Allow": "GET"})
+        if path.startswith("/x/"):
             if not self._guard():
                 return None
             return self._json(405, {"detail": "HEAD is not supported for views; use GET."}, headers={"Allow": "GET"})
@@ -718,6 +789,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return None
         path = self.path.split("?", 1)[0]
+        if path.startswith("/api/chat/"):
+            return self._chat(path)
         if path == "/api/services/restart":
             if not self._same_origin():
                 return self._json(403, {"detail": "cross-origin request refused"})
@@ -920,6 +993,7 @@ def main():
         pass
     finally:
         prune_stop.set()
+        shutdown_chat()
         httpd.server_close()
 
 

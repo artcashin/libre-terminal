@@ -20,6 +20,15 @@ none of it is copied into this repository):
   * plotly (the plotly.js bundle shipped inside the Python package is served to
     the browser unmodified), MIT License.
   * xlrd, BSD License; uv (installer, by Astral), MIT / Apache-2.0.
+  * cryptography, Apache License 2.0 or BSD License; websockets, BSD License
+    (both already installed with the OpenBB Platform; used by the opt-in chat).
+
+Test vectors copied into scripts/tests/fixtures/nostr/ for offline tests:
+
+  * bip340-test-vectors.csv, from the BIP-340 specification
+    (github.com/bitcoin/bips), BSD 2-Clause License.
+  * nip44.vectors.json, the NIP-44 v2 conformance vectors referenced by the
+    NIP-44 specification (github.com/paulmillr/nip44).
 
 scripts/run_backend.py changes the behaviour of some OpenBB functions at run
 time (monkey-patching, in memory; no OpenBB file is modified or redistributed).

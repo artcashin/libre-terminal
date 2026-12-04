@@ -167,6 +167,20 @@ The News dashboard separates curated market headlines (folding duplicate wire st
 - **Custom dashboards:** Build your own tabs or dashboards with `+`, rearrange cards freely, and restore any built-in dashboard to its original layout through **⋯ > Reset to default layout**.
 - **Shortcuts and status:** Press `?` to view keyboard shortcuts (`/` focuses search, `s` changes the symbol on the current page, `[` and `]` move between tabs, double-clicking a card header maximizes it). Open **Data Explorers > Data status** to see which sources are down upstream and which API keys are configured.
 
+## Libre Chat (experimental, opt-in)
+
+Libre Chat is an optional chat drawer built on the open Nostr protocol, opened from the top-bar **Chat** button. It is off every time Libre Terminal starts: nothing connects to any relay until you click **Chat** and enable it, so if you never enable it, the terminal never exchanges any data over Nostr. The relays it uses (four public relays by default) can be changed in **Chat > Settings**.
+
+- **Your chats, open or closed:** After enabling, the drawer opens on your list of chats: the global room (everyone is in it and it cannot be left), any rooms you added, and direct messages; click one to switch to it (clicking a closed chat opens it). **Chat > Settings** lists every chat with its green **Open** / red **Closed** switch. Close any chat you do not want: a closed chat downloads nothing at all. If you still want to hear about it, set **Notify while closed** to **Mentions** or **All** (its messages are then downloaded in the background to count them).
+- **Your own rooms:** Join a named room (anyone using Libre Terminal who types the same name can join) or create a private room and share its invite code (`ltroom1…`); only people with the code can read or post. To remove someone from a private room, create a new one. Rooms are added in **Chat > Settings**, where rooms you added can also be closed, left (**Leave**) or removed with their history (**Delete**).
+- **Libre Terminal only:** Room messages are encrypted to a room key and posted under one-time keys, so relays and other Nostr apps see only opaque events. Direct messages are end-to-end encrypted (NIP-17, NIP-59, NIP-44 v2) with a Libre Terminal key layer, so other Nostr apps can neither read them nor send you ones Libre Terminal accepts. There is no public profile: your display name travels only inside your encrypted messages.
+- **Ticker & card sharing:** `$TICKER` mentions link straight to the security in the terminal. You can attach a card from the active built-in dashboard (`+ Card`), and incoming `lt-card` attachments only open if their dashboard and card IDs exist in the built-in layout; unknown IDs or malformed tickers stay inert plain text.
+- **Contacts & mentions:** Save any key as a local contact with your own nickname and note (stored only in `local/chat/`, never published); a saved nickname always replaces the name a key gives itself, and an unsaved key whose name copies a contact's nickname or your own name is flagged `unverified`. Type `@` to mention someone: mentions of you are highlighted and counted on the chat's `@` badge.
+- **Local search & export:** Search the messages stored on this computer (text, contact nicknames, and names; deleted and muted messages excluded) and export a room or a DM thread as CSV or JSON. Exports are served with `Cache-Control: no-store`, contain public keys and message text only (never a secret key), and neutralise spreadsheet formulas in CSV cells.
+- **No moderators:** Nobody can hide messages for others. You decide what you see: mute users, messages, or words (kept on this computer only), close a chat, or set a proof-of-work minimum (NIP-13). Outgoing rate limits and per-author flood caps keep spam down.
+- **Privacy & compliance:** The global room and named rooms are readable by anyone running Libre Terminal or reading its source, and room messages are permanent (deletion requests are advisory only). Relays see your IP address while you are connected. Remote URLs are shown as links and never auto-loaded as images. Do not use this chat for business communications at regulated firms.
+- **Local key storage:** Your key and private-room codes live under `local/chat/` (encrypted via Windows DPAPI at rest, or passphrase-encrypted NIP-49 `ncryptsec` on macOS/Linux and for exported backups). Secret keys never leave the local Python server and never reach the browser or logs. The Windows-protected key opens only under the same Windows account, so before moving to another computer, back it up with **Chat > Settings > Export ncryptsec** and import it there.
+
 ## Official sovereign yield curves
 
 **Rates & Curves > By Country** draws each curve from its official source. Daily curves cover eight major sovereign markets with no API key, and monthly OECD rates cover roughly 30 more:
@@ -211,10 +225,10 @@ To add keys, double-click **`Setup-Keys.cmd`** in your `Libre-Terminal` folder, 
 
 ## Updating and troubleshooting
 
-Everything personal (your watchlists, custom layouts, peer lists, and optional API keys) lives inside the `local` folder.
+Everything personal (your watchlists, custom layouts, peer lists, optional API keys, and Libre Chat keys and history if you enable it) lives inside the `local` folder.
 
 - **Updating to a newer release:** **`Start.cmd`** checks GitHub for a newer release when it launches. If a newer version exists, it shows what changed and lets you update in place (keeping your `local` folder), skip once, or turn off startup checks (`launcher.py update --enable` turns them back on). If you are already on the latest version, it launches straight away. To update by hand instead: run **`Stop.cmd`** in your old folder, download and extract the new ZIP, copy your old `local` folder into the new `Libre-Terminal` folder, then run **`Install.cmd`** and **`Start.cmd`**.
-- **Backing up or moving computers:** Stop the terminal and copy the `local` folder. To start completely fresh, stop the terminal and delete `local`.
+- **Backing up or moving computers:** Stop the terminal and copy the `local` folder. If you use Libre Chat, also export your chat key (**Chat > Settings > Export ncryptsec**), because its Windows-protected copy does not open on another computer or account. To start completely fresh, stop the terminal and delete `local`.
 
 | Problem | What to do |
 |---|---|
@@ -255,7 +269,7 @@ To update a git clone, stop the terminal, run `git pull`, and re-run `Install.cm
 
 ### Local data folder
 
-Everything personal lives in `local/`, which git ignores. The terminal writes `local/README.txt` describing its contents on each start. Logs are in `local/logs/` (`ui.log`, `v5.log`, `v4.log`, and freeze dumps). A log that passes 5 MB is renamed to `.log.1` (the one before that to `.log.2`), also while the terminal keeps running, so logs never grow without bound.
+Everything personal lives in `local/`, which git ignores. The terminal creates `local/README.txt` describing its contents whenever it is missing. Logs are in `local/logs/` (`ui.log`, `v5.log`, `v4.log`, and freeze dumps). A log that passes 5 MB is renamed to `.log.1` (the one before that to `.log.2`), also while the terminal keeps running, so logs never grow without bound.
 
 ### For contributors
 
@@ -271,7 +285,7 @@ Architecture, the source contract, the saved-state schema, runtime patches, and 
 .venv-v5/bin/python scripts/launcher.py check
 ```
 
-`test` runs all offline test files in parallel (about 30 seconds, including three headless browser suites when Edge or Chrome is installed; `--fast` skips them). `check` covers encoding, lint, hygiene, and source checks. `gate` runs the release gates G1–G5 against a running terminal and records the evidence.
+`test` runs all offline test files in parallel (under a minute, including three headless browser suites when Edge or Chrome is installed; `--fast` skips them). `check` covers encoding, lint, hygiene, and source checks. `gate` runs the release gates G1–G5 against a running terminal and records the evidence.
 
 </details>
 

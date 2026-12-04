@@ -170,6 +170,20 @@ El panel News separa los titulares de mercado seleccionados (que agrupan en una 
 - **Paneles personalizados:** Cree sus propias pestañas o paneles con `+`, reorganice libremente las tarjetas y restablezca el diseño original de cualquier panel predefinido mediante **⋯ > Reset to default layout**.
 - **Atajos y estado:** Presione `?` para ver los atajos de teclado (`/` lleva el foco a la búsqueda, `s` cambia el símbolo de la página actual, `[` y `]` permiten pasar de una pestaña a otra, y un doble clic en la cabecera de una tarjeta la maximiza). Abra **Data Explorers > Data status** para ver qué fuentes presentan incidencias en origen y qué claves API están configuradas.
 
+## Libre Chat (experimental, opcional)
+
+Libre Chat es un panel de chat opcional basado en el protocolo abierto Nostr que se abre con el botón **Chat** de la barra superior. Se desactiva cada vez que se inicia Libre Terminal: nada se conecta a ningún relé hasta que usted pulsa **Chat** y lo activa, de modo que, si nunca lo activa, el terminal no intercambia ningún dato por Nostr. Los relés que utiliza (cuatro relés públicos por defecto) se pueden cambiar en **Chat > Settings**.
+
+- **Sus chats, abiertos o cerrados:** Tras activarlo, el panel se abre en su lista de chats: la sala global (todos están en ella y no se puede abandonar), las salas que haya añadido y los mensajes directos; haga clic en uno para cambiar a él (al hacer clic en un chat cerrado, se abre). **Chat > Settings** muestra cada chat con su interruptor verde **Open** / rojo **Closed**. Cierre cualquier chat que no quiera: un chat cerrado no descarga nada. Si aun así quiere enterarse de lo que ocurre, configure **Notify while closed** en **Mentions** o **All** (sus mensajes se descargan entonces en segundo plano para contarlos).
+- **Sus propias salas:** Únase a una sala con nombre (cualquier usuario de Libre Terminal que escriba el mismo nombre puede entrar) o cree una sala privada y comparta su código de invitación (`ltroom1…`); solo quien tenga el código puede leer o publicar. Para excluir a alguien de una sala privada, cree una nueva. Las salas se añaden en **Chat > Settings**, donde las salas añadidas también se pueden cerrar, abandonar (**Leave**) o eliminar junto con su historial (**Delete**).
+- **Solo Libre Terminal:** Los mensajes de las salas se cifran con una clave de sala y se publican con claves de un solo uso, de modo que los relés y otras aplicaciones de Nostr solo ven eventos opacos. Los mensajes directos están cifrados de extremo a extremo (NIP-17, NIP-59, NIP-44 v2) con una capa de clave propia de Libre Terminal, por lo que otras aplicaciones de Nostr no pueden leerlos ni enviarle mensajes que Libre Terminal acepte. No hay perfil público: su nombre visible solo viaja dentro de sus mensajes cifrados.
+- **Compartir tickers y tarjetas:** Las menciones `$TICKER` enlazan directamente con el valor en el terminal. Puede adjuntar una tarjeta del panel integrado activo (`+ Card`), y los adjuntos `lt-card` recibidos solo se abren si sus ID de panel y de tarjeta existen en el diseño integrado; los ID desconocidos o los tickers mal formados quedan como texto plano inerte.
+- **Contactos y menciones:** Guarde cualquier clave como contacto local con su propio apodo y una nota (almacenados solo en `local/chat/`, nunca publicados); un apodo guardado siempre sustituye al nombre que se atribuye la propia clave, y una clave no guardada cuyo nombre copie el apodo de un contacto o su propio nombre se marca como `unverified`. Escriba `@` para mencionar a alguien: las menciones a usted se resaltan y se cuentan en la insignia `@` del chat.
+- **Búsqueda local y exportación:** Busque en los mensajes almacenados en este equipo (texto, apodos de contactos y nombres; se excluyen los mensajes eliminados y silenciados) y exporte una sala o una conversación directa en CSV o JSON. Las exportaciones se sirven con `Cache-Control: no-store`, contienen solo claves públicas y el texto de los mensajes (nunca una clave secreta) y neutralizan las fórmulas de hoja de cálculo en las celdas CSV.
+- **Sin moderadores:** Nadie puede ocultar mensajes a los demás. Usted decide lo que ve: silencie usuarios, mensajes o palabras (solo en este equipo), cierre un chat o fije un mínimo de prueba de trabajo (NIP-13). Los límites de envío y los topes de mensajes entrantes por autor contienen el spam.
+- **Privacidad y cumplimiento normativo:** La sala global y las salas con nombre pueden leerlas todas las personas que ejecuten Libre Terminal o lean su código fuente, y los mensajes de las salas son permanentes (las solicitudes de eliminación son solo orientativas). Los relés ven su dirección IP mientras está conectado. Las URL remotas se muestran como enlaces y nunca se cargan automáticamente como imágenes. No utilice este chat para comunicaciones profesionales en entidades reguladas.
+- **Almacenamiento local de claves:** Su clave y los códigos de las salas privadas se guardan en `local/chat/` (cifrados en reposo con DPAPI de Windows, o cifrados con contraseña como `ncryptsec` NIP-49 en macOS/Linux y en las copias exportadas). Las claves secretas nunca salen del servidor Python local y nunca llegan al navegador ni a los registros. La clave protegida por Windows solo se abre con la misma cuenta de Windows, así que, antes de cambiar de equipo, haga una copia con **Chat > Settings > Export ncryptsec** e impórtela en el nuevo.
+
 ## Curvas de rendimiento soberanas oficiales
 
 **Rates & Curves > By Country** construye cada curva a partir de su fuente oficial. Las curvas diarias cubren ocho grandes mercados de deuda soberana sin necesidad de clave API, y las tasas mensuales de la OCDE abarcan unos 30 más:
@@ -214,10 +228,10 @@ Para añadir claves, haga doble clic en **`Setup-Keys.cmd`** en su carpeta `Libr
 
 ## Actualización y solución de problemas
 
-Todo lo personal (sus listas de seguimiento, diseños personalizados, listas de comparables y claves API opcionales) se guarda en la carpeta `local`.
+Todo lo personal (sus listas de seguimiento, diseños personalizados, listas de comparables, claves API opcionales y, si activa Libre Chat, sus claves e historial de chat) se guarda en la carpeta `local`.
 
 - **Actualización a una versión más reciente:** Al iniciarse, **`Start.cmd`** comprueba en GitHub si hay una versión más reciente. Si la hay, muestra los cambios y le permite actualizar en el mismo lugar (conservando su carpeta `local`), omitir la actualización esta vez o desactivar las comprobaciones al inicio (`launcher.py update --enable` las vuelve a activar). Si ya dispone de la última versión, se inicia de inmediato. Para actualizar manualmente: ejecute **`Stop.cmd`** en la carpeta antigua, descargue y extraiga el nuevo ZIP, copie la carpeta `local` antigua en la nueva carpeta `Libre-Terminal` y, a continuación, ejecute **`Install.cmd`** y **`Start.cmd`**.
-- **Copia de seguridad o cambio de equipo:** Detenga el terminal y copie la carpeta `local`. Para empezar completamente de cero, detenga el terminal y elimine `local`.
+- **Copia de seguridad o cambio de equipo:** Detenga el terminal y copie la carpeta `local`. Si usa Libre Chat, exporte también su clave de chat (**Chat > Settings > Export ncryptsec**), ya que su copia protegida por Windows no se abre en otro equipo ni en otra cuenta. Para empezar completamente de cero, detenga el terminal y elimine `local`.
 
 | Problema | Qué hacer |
 |---|---|
@@ -258,7 +272,7 @@ Para actualizar un clon de git, detenga el terminal, ejecute `git pull` y vuelva
 
 ### Carpeta de datos local
 
-Todo lo personal se guarda en `local/`, que git ignora. En cada inicio, el terminal escribe `local/README.txt`, donde se describe su contenido. Los registros están en `local/logs/` (`ui.log`, `v5.log`, `v4.log` y volcados de bloqueos). Cuando un registro supera los 5 MB, se renombra a `.log.1` (y el anterior, a `.log.2`), también mientras el terminal sigue en ejecución, de modo que los registros nunca crecen sin límite.
+Todo lo personal se guarda en `local/`, que git ignora. El terminal crea `local/README.txt`, donde se describe su contenido, siempre que falte. Los registros están en `local/logs/` (`ui.log`, `v5.log`, `v4.log` y volcados de bloqueos). Cuando un registro supera los 5 MB, se renombra a `.log.1` (y el anterior, a `.log.2`), también mientras el terminal sigue en ejecución, de modo que los registros nunca crecen sin límite.
 
 ### Para colaboradores
 
@@ -274,7 +288,7 @@ La arquitectura, el contrato de fuentes, el esquema del estado guardado, los par
 .venv-v5/bin/python scripts/launcher.py check
 ```
 
-`test` ejecuta en paralelo todos los archivos de pruebas sin conexión (unos 30 segundos, incluidas tres suites de navegador *headless* cuando Edge o Chrome están instalados; `--fast` las omite). `check` abarca codificación, lint, higiene y comprobaciones de fuentes. `gate` ejecuta los controles de publicación G1–G5 contra un terminal en ejecución y registra la evidencia.
+`test` ejecuta en paralelo todos los archivos de pruebas sin conexión (menos de un minuto, incluidas tres suites de navegador *headless* cuando Edge o Chrome están instalados; `--fast` las omite). `check` abarca codificación, lint, higiene y comprobaciones de fuentes. `gate` ejecuta los controles de publicación G1–G5 contra un terminal en ejecución y registra la evidencia.
 
 </details>
 

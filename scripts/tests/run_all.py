@@ -23,7 +23,7 @@ BROWSER_TESTS = {"test_frontend.py", "test_viewing.py", "test_legend_change.py"}
 
 
 def select_tests(all_tests: list[Path], patterns: list[str] | None = None, fast: bool = False) -> list[Path]:
-    """Filter test_*.py paths by substring patterns (case-insensitive) and optional --fast (skipping test_frontend)."""
+    """Filter test_*.py paths by substring patterns (case-insensitive) and optional --fast (skipping BROWSER_TESTS)."""
     selected = list(all_tests)
     if fast:
         selected = [p for p in selected if p.name not in BROWSER_TESTS]
@@ -57,7 +57,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Run offline checks in isolated subprocesses.")
     ap.add_argument("patterns", nargs="*", help="optional substring filters on test filenames (e.g. numbers sources)")
     ap.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 4), help="parallel worker processes")
-    ap.add_argument("--fast", action="store_true", help="skip headless browser checks (test_frontend.py, test_viewing.py)")
+    ap.add_argument("--fast", action="store_true", help="skip headless browser checks (test_frontend.py, test_viewing.py, test_legend_change.py)")
     ap.add_argument("--fail-fast", action="store_true", help="stop queuing new tests after the first failure")
     ap.add_argument("--live", action="store_true", help="also run the live suites (isolated instance on spare ports; minutes)")
     a = ap.parse_args(argv)

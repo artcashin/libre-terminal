@@ -1,0 +1,744 @@
+"""HTTP adapter between terminal/server.py and ChatService for /api/chat/*.
+
+server.py checks the Host, the same-origin rule and the body size, then calls handle(); it imports this module only
+after POST /api/chat/enable {"enabled": true} in this server process (the chat is off at every launch and `enabled`
+is never saved). Every answer is (status, JSON object, extra headers); every error body is {"detail": text,
+"code": word} with the text passed through redact(). No answer ever carries a secret key or a room secret: identity
+routes return the public key only, export returns the key encrypted (NIP-49) with the caller's passphrase, and a
+private room's invite code is only in the answer of POST /api/chat/rooms {"action": "invite_code"} (Cache-Control:
+no-store).
+
+Contract (every route but status and enable answers 409 {"code": "disabled"} while the chat is off):
+
+  GET  /api/chat/status    {enabled, identity: null | {pubkey, npub, name, locked, exists, format},
+                            rooms: [{id, kind: "global"|"named"|"private", name, open, notify_closed:
+                            "none"|"mentions"|"all", removable, locked, unread, mentions}], dms_open,
+                            dms_notify_closed, relays: [{url, state, connected, last_error, last_notice, eose}],
+                            relay_urls (the saved room relays, also while no chat is subscribed),
+                            unread: {room, dm}, unread_mentions, cursor, pow_min, dm_relays, dm_decrypt_failed}
+  GET  /api/chat/feed      ?cursor&wait (<= 25 s)&limit (<= 200)&scope=all|room|dm&room_id&peer
+                            -> {cursor, events, profiles, relays, errors}
+  GET  /api/chat/dms       -> {threads, decrypt_failed}
+  GET  /api/chat/contacts  -> {contacts}
+  GET  /api/chat/search    ?q&scope&room_id&peer&limit -> {query, events, profiles, contacts}
+  GET  /api/chat/export    ?format=csv|json&scope&room_id&peer -> a download
+  POST /api/chat/enable    {enabled, passphrase?} -> status
+  POST /api/chat/identity  {action: generate|import|unlock|export|profile, ...}; profile {name} -> {pubkey, npub, name}
+                            (the name is local and rides inside each message; nothing is published)
+  POST /api/chat/send      {scope: room|dm, room_id?, peer?, content, reply_to?, card?, mentions?}
+                            -> {id, seq, relays, relay_details}
+  POST /api/chat/read      {scope: room|dm, room_id? | peer, seq?} -> {ok, unread, unread_mentions, rooms}
+  POST /api/chat/delete    {id, reason?, room_id?} -> {id, deletion_id, relays}
+  POST /api/chat/mute      {action: mute|unmute|hide, pubkey | event_id | word, reason?} -> {ok, mutes} (local only)
+  POST /api/chat/contacts  {action: set|delete, pubkey, nickname?, note?}
+  POST /api/chat/settings  {relays?, dm_relays?, pow_min?, dms_open?, dms_notify_closed?} -> status
+  POST /api/chat/rooms     {action, name?, code?, room_id?, notify_closed?}:
+                            join_name {name} | create_private {name?} | join_invite {code} | open {room_id} |
+                            close {room_id} | notify {room_id, notify_closed} | leave {room_id} |
+                            leave_delete {room_id} -> {ok, room?, left?, deleted?, rooms};
+                            invite_code {room_id} -> {code} (no-store). leave / leave_delete on the global room -> 400.
+                            create_private / join_invite while the sealed room secrets cannot be opened -> 409
+                            {"code": "room_secrets_unreadable"} (the file is kept, never overwritten).
+
+room_id: a listed room's id (64 hex). With scope "room" it may be left out only while the global room is the only
+room in the list; otherwise 400 {"code": "room_required"}. An unknown room -> 404 {"code": "unknown_room"}.
+
+Long-polls (GET /api/chat/feed) hold at most MAX_POLLERS threads; they never use the view (/x/*) slots.
+"""
+
+import csv
+import io
+import json
+import math
+import re
+import threading
+import time
+import urllib.parse
+
+from redact import redact, register_secret
+
+from . import cards, constants, crypto
+from .events import is_hex64
+from .service import ChatService
+
+MAX_POLLERS = 4
+MAX_WAIT_SEC = 25.0
+MAX_LIMIT = 200
+MUTE_SOURCE = "self"                 # the owner's own mutes (local only)
+MAX_WORD_CHARS = 64
+_SETTINGS = ("relays", "dm_relays", "pow_min", "dms_open", "dms_notify_closed")
+_ROOM_ACTIONS = ("join_name", "create_private", "join_invite", "open", "close", "notify", "leave", "leave_delete",
+                 "invite_code")
+_CARD_ID = re.compile(r"[A-Za-z0-9:_.-]{1,128}")
+_TICKER = cards.TICKER_RE
+NO_STORE = {"Cache-Control": "no-store"}
+MAX_NICKNAME = 64
+MAX_NOTE = 256
+MAX_MENTIONS = 16
+MAX_SEARCH_LIMIT = 200
+EXPORT_FIELDS = ("timestamp", "scope", "peer", "id", "pubkey", "author_nickname", "author_name", "reply_to", "content",
+                 "cards")
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+_lock = threading.Lock()
+_svc: ChatService | None = None
+_pollers = threading.BoundedSemaphore(MAX_POLLERS)
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, detail: str, headers: dict | None = None):
+        super().__init__(detail)
+        self.status, self.code, self.detail, self.headers = status, code, detail, headers or {}
+
+
+class _Bucket:
+    """Token bucket for outgoing messages: `rate` per second, at most `burst` at once."""
+
+    def __init__(self, rate: float, burst: int):
+        self.rate, self.burst = rate, burst
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._tokens, self._at = float(self.burst), time.monotonic()
+
+    def drain(self) -> None:
+        with self._lock:
+            self._tokens, self._at = 0.0, time.monotonic()
+
+    def take(self) -> float:
+        """0 when a message may go now (one token used), else the seconds until the next one."""
+        with self._lock:
+            now = time.monotonic()
+            self._tokens = min(float(self.burst), self._tokens + (now - self._at) * self.rate)
+            self._at = now
+            if self._tokens >= 1.0:
+                self._tokens -= 1.0
+                return 0.0
+            return (1.0 - self._tokens) / self.rate
+
+    def refund(self) -> None:
+        with self._lock:
+            self._tokens = min(float(self.burst), self._tokens + 1.0)
+
+
+_room_bucket = _Bucket(0.5, 5)       # room: 1 per 2 s, burst 5
+_dm_bucket = _Bucket(1.0, 8)         # DM: 1 per s, burst 8
+
+
+# ---------------------------------------------------------------------- lifecycle
+def service() -> ChatService:
+    """The one ChatService of this process (created on first use, off until POST /api/chat/enable)."""
+    global _svc
+    with _lock:
+        if _svc is None:
+            _svc = ChatService(on_secret=register_secret)
+        return _svc
+
+
+def shutdown() -> None:
+    """Wake every long-poll at once, close relay connections; the next request starts a fresh service."""
+    global _svc
+    with _lock:
+        svc, _svc = _svc, None
+    if svc is not None:
+        svc.shutdown()
+
+
+# ---------------------------------------------------------------------- helpers
+def _err(status: int, code: str, detail: str, headers: dict | None = None):
+    raise ApiError(status, code, detail, headers)
+
+
+def _str(body: dict, key: str, *, required: bool = False, code: str = "bad_request") -> str | None:
+    v = body.get(key)
+    if v is None and not required:
+        return None
+    if not isinstance(v, str):
+        _err(400, code, f"{key} must be text.")
+    return v
+
+
+def _unlocked(svc: ChatService) -> bool:
+    return bool(svc.status()["identity"]["unlocked"])
+
+
+def _relays(svc: ChatService) -> list:
+    return [{"url": h.get("url", ""), "state": h.get("state", "down"), "connected": bool(h.get("connected")),
+             "last_error": redact(h.get("last_error") or ""), "last_notice": redact(h.get("last_notice") or ""),
+             "eose": bool(h.get("eose"))} for h in svc.relay_health()]
+
+
+def _name_of(svc: ChatService, pubkey: str) -> str:
+    if not pubkey:
+        return ""
+    return (svc.store.get_profiles([pubkey]).get(pubkey) or {}).get("name", "")
+
+
+def _identity(svc: ChatService, info: dict) -> dict:
+    return {"pubkey": info["pubkey"], "npub": info["npub"], "name": _name_of(svc, info["pubkey"])}
+
+
+def _room_id(svc: ChatService, value) -> str:
+    """A listed room id; left out only while the global room is the only room (see the module docstring)."""
+    entries = svc.room_entries()
+    if value is None or value == "":
+        if len(entries) == 1:
+            return entries[0]["id"]
+        _err(400, "room_required", "room_id is required: there is more than one room.")
+    if not is_hex64(value):
+        _err(400, "bad_request", "room_id must be 64 lowercase hex characters.")
+    if not any(e["id"] == value for e in entries):
+        _err(404, "unknown_room", "Unknown room.")
+    return value
+
+
+def _rooms(svc: ChatService) -> list:
+    try:
+        return svc.list_rooms()
+    except RuntimeError:
+        return []
+
+
+def _relay_statuses(res: dict) -> tuple[dict, dict]:
+    res = res or {}
+    return ({u: st.get("status", "pending") for u, st in res.items()},
+            {u: {"status": st.get("status", "pending"), "message": redact(st.get("message") or "")} for u, st in res.items()})
+
+
+def _unread(svc: ChatService) -> dict:
+    try:
+        return svc.unread_counts()
+    except RuntimeError:                 # store closed under this request
+        return {"room": 0, "dm": 0}
+
+
+def _unread_mentions(svc: ChatService) -> int:
+    try:
+        return int(svc.unread_mentions())
+    except RuntimeError:
+        return 0
+
+
+def _peer_hex(value) -> str | None:
+    """A 64-hex public key, or the key inside an npub; None for anything else."""
+    if is_hex64(value):
+        return value
+    if isinstance(value, str) and value.strip().lower().startswith("npub1"):
+        try:
+            hrp, raw = crypto.nip19_decode(value.strip())
+        except (ValueError, TypeError):
+            return None
+        if hrp == "npub" and isinstance(raw, (bytes, bytearray)) and len(raw) == 32:
+            return bytes(raw).hex()
+    return None
+
+
+def _decrypt_failed(ev: dict) -> bool:
+    tags = ev.get("tags")
+    return ev.get("kind") == constants.KIND_GIFT_WRAP and isinstance(tags, list) and ["decrypt-failed", "1"] in tags
+
+
+def status() -> dict:
+    svc = service()
+    st = svc.status()
+    ident = st["identity"]
+    identity = None
+    if ident["exists"]:
+        identity = {**_identity(svc, ident), "locked": not ident["unlocked"], "exists": True, "format": ident["format"]}
+    s = st["settings"]
+    return {"enabled": bool(st["enabled"]), "identity": identity, "rooms": st["rooms"], "dms_open": bool(s["dms_open"]),
+            "dms_notify_closed": s["dms_notify_closed"], "relays": _relays(svc), "relay_urls": list(s["relays"]), "unread": _unread(svc),
+            "unread_mentions": _unread_mentions(svc), "cursor": int(st["latest_seq"]), "pow_min": s["pow_min"],
+            "dm_relays": list(s["dm_relays"]), "dm_decrypt_failed": int(st.get("dm_decrypt_failed", 0))}
+
+
+# ---------------------------------------------------------------------- GET routes
+def _feed(query: dict) -> tuple:
+    def num(key, default, cast):
+        raw = query.get(key, "")
+        if raw == "":
+            return default
+        try:
+            v = cast(raw)
+        except (TypeError, ValueError, OverflowError):
+            _err(400, "bad_request", f"{key} must be a number.")
+        if isinstance(v, float) and not math.isfinite(v):
+            _err(400, "bad_request", f"{key} must be a finite number.")
+        return v
+
+    cursor = max(0, num("cursor", 0, int))
+    wait = max(0.0, min(num("wait", 0.0, float), MAX_WAIT_SEC))
+    limit = max(1, min(num("limit", MAX_LIMIT, int), MAX_LIMIT))
+    scope, peer = _scope_peer(query)
+    if not _pollers.acquire(blocking=False):
+        _err(429, "poll_limit", "Too many chat updates are waiting; try again shortly.", {"Retry-After": "1"})
+    try:
+        svc = service()
+        res = svc.wait_for_events(cursor, wait, scope, peer, limit)
+        evs = [_with_cards({**e, "decrypt_failed": True} if _decrypt_failed(e) else e) for e in res["events"]]
+        out = {"cursor": res["cursor"], "events": evs, "profiles": res["profiles"], "relays": _relays(svc),
+               "errors": []}
+    finally:
+        _pollers.release()
+    return 200, out, dict(NO_STORE)
+
+
+def _with_cards(e: dict) -> dict:
+    """Attach the resolved shared cards to an event that carries lt-card tags (unknown ones read as plain text)."""
+    tags = e.get("tags") or []
+    if e.get("deleted") or not isinstance(tags, list) or not any(isinstance(t, list) and t and t[0] == cards.TAG for t in tags):
+        return e
+    return {**e, "cards": cards.resolve_event_cards(tags)}
+
+
+def _dms() -> tuple:
+    """DM threads, newest first, with unread counts and whether the peer has published inbox relays."""
+    svc = service()
+    return 200, {"threads": svc.list_dm_threads(), "decrypt_failed": int(svc.dm_decrypt_failed)}, {}
+
+
+def _scope_peer(query: dict) -> tuple[str, str]:
+    """(scope, peer): peer is the room id for scope "room" (room_id), a DM partner for scope "dm" (peer)."""
+    scope = query.get("scope") or "all"
+    if scope not in ("all", "room", "dm"):
+        _err(400, "bad_request", "scope must be all, room or dm.")
+    if scope == "room":
+        return scope, _room_id(service(), query.get("room_id", ""))
+    if query.get("room_id"):
+        _err(400, "bad_request", "room_id goes with scope room.")
+    peer = query.get("peer", "")
+    if peer and not is_hex64(peer):
+        _err(400, "bad_request", "peer must be 64 lowercase hex characters.")
+    return scope, peer
+
+
+def _contacts_get() -> tuple:
+    return 200, {"contacts": service().list_contacts()}, dict(NO_STORE)
+
+
+def _search(query: dict) -> tuple:
+    """Local history search (the SQLite store only; nothing is asked of a relay)."""
+    q = query.get("q", "")
+    if not isinstance(q, str) or not q.strip() or len(q.strip()) > 200:
+        _err(400, "bad_request", "q must be 1 to 200 characters.")
+    scope, peer = _scope_peer(query)
+    raw = query.get("limit", "")
+    try:
+        limit = 100 if raw == "" else int(raw)
+    except (TypeError, ValueError, OverflowError):
+        _err(400, "bad_request", "limit must be a number.")
+    limit = max(1, min(limit, MAX_SEARCH_LIMIT))
+    try:
+        res = service().search_events(q, scope=scope, peer=peer, limit=limit)
+    except ValueError as e:
+        _err(400, "bad_request", str(e))
+    res["events"] = [_with_cards(e) for e in res["events"]]
+    return 200, res, dict(NO_STORE)
+
+
+def _csv_cell(v) -> str:
+    """A spreadsheet-safe cell: text that a spreadsheet would read as a formula gets a leading apostrophe."""
+    s = "" if v is None else str(v)
+    if s.startswith(_FORMULA_START) or s.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+        return "'" + s
+    return s
+
+
+def _export(query: dict) -> tuple:
+    """Local history as a CSV or JSON download (public keys and message text only; never a secret)."""
+    fmt = query.get("format") or "csv"
+    if fmt not in ("csv", "json"):
+        _err(400, "bad_request", "format must be csv or json.")
+    scope, peer = _scope_peer(query)
+    try:
+        rows = service().export_history(scope=scope, peer=peer)
+    except ValueError as e:
+        _err(400, "bad_request", str(e))
+    slug = scope if not peer or peer == constants.GLOBAL_CHANNEL_ID else f"{scope}-{peer[:12]}"
+    if fmt == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(EXPORT_FIELDS)
+        for r in rows:
+            w.writerow([_csv_cell(" | ".join(r[k]) if k == "cards" else r[k]) for k in EXPORT_FIELDS])
+        body, ctype = buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8"
+    else:
+        doc = {"exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "scope": scope, "peer": peer,
+               "count": len(rows), "messages": rows}
+        body, ctype = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"), "application/json; charset=utf-8"
+    return 200, body, {"Content-Type": ctype, "Cache-Control": "no-store",
+                       "Content-Disposition": f'attachment; filename="libre-terminal-chat-{slug}.{fmt}"'}
+
+
+# ---------------------------------------------------------------------- POST routes
+def _enable(body: dict) -> tuple:
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        _err(400, "bad_request", "enabled must be true or false.")
+    passphrase = _str(body, "passphrase")
+    svc = service()
+    if enabled:
+        try:
+            svc.enable(passphrase or None)
+        except ValueError:
+            _err(401, "bad_passphrase", "Wrong passphrase.")
+    else:
+        svc.disable()
+    return 200, status(), {}
+
+
+def _identity_route(body: dict) -> tuple:
+    action = body.get("action")
+    svc = service()
+    passphrase = _str(body, "passphrase")
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        _err(400, "bad_request", "replace must be true or false.")
+    if action in ("generate", "import"):
+        if not replace and svc.store.identity_format() is not None:
+            _err(409, "identity_exists", "An identity already exists; replace it explicitly.")
+        try:
+            if action == "generate":
+                info = svc.generate_identity(passphrase or None, replace=replace)
+            else:
+                secret = _str(body, "secret", required=True, code="invalid_secret")
+                encrypted = secret.strip().lower().startswith("ncryptsec1")
+                try:
+                    info = svc.import_identity(secret, passphrase or None, replace=replace)
+                except ValueError as e:
+                    if str(e).startswith("unlock the identity"):
+                        raise
+                    if encrypted and passphrase:
+                        _err(401, "bad_passphrase", "Wrong passphrase for this encrypted key.")
+                    _err(400, "invalid_secret", "Not a valid secret key (nsec, 64 hex characters or ncryptsec).")
+        except ValueError as e:
+            if str(e).startswith("unlock the identity"):
+                _err(409, "identity_locked", "Unlock the current identity first: private room secrets are sealed under it.")
+            _err(400, "bad_request", str(e))
+        return 200, _identity(svc, info), dict(NO_STORE)
+    if action == "unlock":
+        if svc.store.identity_format() is None:
+            _err(404, "no_identity", "There is no identity to unlock.")
+        try:
+            info = svc.unlock_identity(passphrase or None)
+        except ValueError:
+            _err(401, "bad_passphrase", "Wrong passphrase.")
+        return 200, _identity(svc, info), dict(NO_STORE)
+    if action == "export":
+        if not isinstance(passphrase, str) or len(passphrase) < 8:
+            _err(400, "weak_passphrase", "Choose a passphrase of at least 8 characters to protect the exported key.")
+        if not _unlocked(svc):
+            _err(503, "no_identity", "No unlocked identity.")
+        out = svc.export_identity(passphrase)
+        return 200, {"ncryptsec": out["ncryptsec"], "pubkey": out["pubkey"], "npub": out["npub"]}, dict(NO_STORE)
+    if action == "profile":
+        if not _unlocked(svc):
+            _err(503, "no_identity", "No unlocked identity.")
+        name = _str(body, "name", code="invalid_profile")
+        st = svc.status()["identity"]
+        if name is not None:
+            try:
+                svc.update_profile(name)
+            except ValueError as e:
+                _err(400, "invalid_profile", str(e))
+        return 200, {"pubkey": st["pubkey"], "npub": st["npub"], "name": _name_of(svc, st["pubkey"])}, {}
+    _err(400, "bad_request", "action must be generate, import, unlock, export or profile.")
+
+
+def _card_tag(card) -> list:
+    if not isinstance(card, dict):
+        _err(400, "invalid_message", "card must be an object.")
+    dash, cid, ticker = card.get("dashboard_id"), card.get("card_id"), card.get("ticker")
+    if not (isinstance(dash, str) and _CARD_ID.fullmatch(dash) and isinstance(cid, str) and _CARD_ID.fullmatch(cid)):
+        _err(400, "invalid_message", "card needs a dashboard_id and a card_id.")
+    if ticker in (None, ""):
+        return ["lt-card", dash, cid]
+    if not (isinstance(ticker, str) and _TICKER.fullmatch(ticker)):
+        _err(400, "invalid_message", "invalid card ticker.")
+    return ["lt-card", dash, cid, ticker]
+
+
+def _send(body: dict) -> tuple:
+    scope = body.get("scope", "room")
+    if scope not in ("room", "dm"):
+        _err(400, "invalid_message", "scope must be room or dm.")
+    content = body.get("content")
+    if not isinstance(content, str) or not content.strip():
+        _err(400, "invalid_message", "The message is empty.")
+    reply_to = body.get("reply_to")
+    if reply_to is not None and not is_hex64(reply_to):
+        _err(400, "invalid_message", "Invalid reply id.")
+    tags = [_card_tag(body["card"])] if body.get("card") is not None else []
+    mentions = body.get("mentions")
+    if mentions is not None:
+        if not isinstance(mentions, list) or len(mentions) > MAX_MENTIONS or not all(is_hex64(m) for m in mentions):
+            _err(400, "invalid_message", f"mentions must be a list of up to {MAX_MENTIONS} 64-hex public keys.")
+        mentions = list(dict.fromkeys(mentions)) or None
+    svc = service()
+    room_id = _room_id(svc, body.get("room_id")) if scope == "room" else None
+    if scope == "dm" and body.get("room_id") is not None:
+        _err(400, "invalid_message", "room_id goes with scope room.")
+    if not _unlocked(svc):
+        _err(503, "no_identity", "Create or unlock an identity to send messages.")
+    bucket = _dm_bucket if scope == "dm" else _room_bucket
+    wait = bucket.take()
+    if wait > 0:
+        retry = max(1, math.ceil(wait))
+        _err(429, "rate_limited", f"Sending too fast; try again in {retry} s.", {"Retry-After": str(retry)})
+    try:
+        if scope == "dm":
+            peer = _peer_hex(body.get("peer"))
+            if peer is None:
+                _err(400, "invalid_message", "peer must be 64 lowercase hex characters or an npub.")
+            res = svc.send_dm(peer, content, reply_to=reply_to, extra_tags=tags or None, mentions=mentions)
+        else:
+            res = svc.send_room_message(content, reply_to=reply_to, extra_tags=tags or None, mentions=mentions,
+                                        room_id=room_id)
+    except ConnectionError:
+        bucket.refund()
+        _err(503, "all_relays_down", "Disconnected from all relays; retrying.")
+    except ValueError as e:
+        bucket.refund()
+        if str(e) == "no unlocked identity":
+            _err(503, "no_identity", "Create or unlock an identity to send messages.")
+        if str(e) == "chat is not enabled":
+            _err(409, "disabled", "Chat is disabled.")
+        _state_error(e)
+        _err(400, "invalid_message", str(e))
+    except ApiError:
+        bucket.refund()
+        raise
+    relays, details = _relay_statuses(res.get("relays"))
+    ev = res.get("event") or {}
+    return 200, {"id": ev.get("id", res.get("id", "")), "seq": res.get("seq"), "relays": relays, "relay_details": details}, {}
+
+
+def _state_error(e: ValueError) -> None:
+    """Service refusals that are a state of the chat list, not a bad request."""
+    text = str(e)
+    if text == "room is closed":
+        _err(409, "room_closed", "This room is closed; open it to post.")
+    if text == "direct messages are closed":
+        _err(409, "dms_closed", "Direct messages are closed; open them to send.")
+    if text == "unknown room":
+        _err(404, "unknown_room", "Unknown room.")
+    if text == "room secrets unreadable":
+        _err(409, "room_secrets_unreadable", "The saved private room secrets cannot be opened; they are kept unchanged.")
+    if text.startswith(("room is locked", "unlock the identity")):
+        _err(409, "identity_locked", "Unlock the identity to use private rooms.")
+
+
+def _read(body: dict) -> tuple:
+    scope = body.get("scope")
+    if scope not in ("room", "dm"):
+        _err(400, "bad_request", "scope must be room or dm.")
+    svc = service()
+    peer = ""
+    if scope == "room":
+        peer = _room_id(svc, body.get("room_id"))
+    else:
+        peer = _peer_hex(body.get("peer"))
+        if peer is None:
+            _err(400, "bad_request", "peer must be 64 lowercase hex characters or an npub.")
+    seq = body.get("seq")
+    if seq is not None and (not isinstance(seq, int) or isinstance(seq, bool) or seq < 0):
+        _err(400, "bad_request", "seq must be a non-negative integer.")
+    try:
+        svc.mark_read(scope, peer, seq)
+    except ValueError as e:
+        _err(400, "bad_request", str(e))
+    return 200, {"ok": True, "unread": svc.unread_counts(), "unread_mentions": _unread_mentions(svc),
+                 "rooms": _rooms(svc)}, {}
+
+
+def _delete(body: dict) -> tuple:
+    eid = body.get("id")
+    if not is_hex64(eid):
+        _err(400, "bad_request", "id must be 64 lowercase hex characters.")
+    reason = _str(body, "reason") or ""
+    svc = service()
+    room_id = body.get("room_id")
+    if room_id is not None:
+        room_id = _room_id(svc, room_id)
+    if not _unlocked(svc):
+        _err(503, "no_identity", "No unlocked identity.")
+    try:
+        res = svc.delete_message(eid, reason, room_id=room_id)
+    except ValueError as e:
+        _state_error(e)
+        _err(400, "bad_request", str(e))
+    return 200, {"id": eid, "deletion_id": res["event"]["id"], "relays": _relay_statuses(res["relays"])[0]}, {}
+
+
+def _mute(body: dict) -> tuple:
+    action = body.get("action")
+    if action not in ("mute", "unmute", "hide"):
+        _err(400, "bad_request", "action must be mute, unmute or hide.")
+    pubkey, event_id, word = body.get("pubkey"), body.get("event_id"), body.get("word")
+    reason = _str(body, "reason") or ""
+    if len(reason) > 256:
+        _err(400, "bad_request", "reason up to 256 characters.")
+    targets = []
+    if pubkey is not None:
+        if not is_hex64(pubkey):
+            _err(400, "bad_request", "pubkey must be 64 lowercase hex characters.")
+        targets.append(("pubkey", pubkey))
+    if event_id is not None:
+        if not is_hex64(event_id):
+            _err(400, "bad_request", "event_id must be 64 lowercase hex characters.")
+        targets.append(("event", event_id))
+    if word is not None:
+        if not isinstance(word, str) or not word.strip() or len(word.strip()) > MAX_WORD_CHARS:
+            _err(400, "bad_request", f"word must be 1 to {MAX_WORD_CHARS} characters.")
+        targets.append(("word", word.strip().lower()))
+    if action == "hide":
+        targets = [t for t in targets if t[0] == "event"]
+    if len(targets) != 1:
+        _err(400, "bad_request", "Give exactly one of pubkey, event_id or word (hide takes event_id).")
+    kind, target = targets[0]
+    svc = service()
+    try:
+        mutes = svc.remove_mute(kind, target) if action == "unmute" else svc.add_mute(kind, target, reason)
+    except ValueError as e:
+        _err(400, "bad_request", str(e))
+    return 200, {"ok": True, "mutes": mutes}, {}
+
+
+def _contacts_post(body: dict) -> tuple:
+    """Local contacts: action set (pubkey, nickname, note?) or delete (pubkey). Never published to a relay."""
+    action = body.get("action")
+    if action not in ("set", "delete"):
+        _err(400, "bad_request", "action must be set or delete.")
+    pubkey = _peer_hex(body.get("pubkey"))
+    if pubkey is None:
+        _err(400, "bad_request", "pubkey must be 64 lowercase hex characters or an npub.")
+    svc = service()
+    if action == "delete":
+        try:
+            removed = svc.remove_contact(pubkey)
+        except ValueError as e:
+            _err(400, "bad_request", str(e))
+        return 200, {"ok": True, "removed": bool(removed), "contacts": svc.list_contacts()}, dict(NO_STORE)
+    nickname = _str(body, "nickname", required=True)
+    note = _str(body, "note") or ""
+    if not 1 <= len(nickname.strip()) <= MAX_NICKNAME:
+        _err(400, "bad_request", f"nickname must be 1 to {MAX_NICKNAME} characters.")
+    if len(note.strip()) > MAX_NOTE:
+        _err(400, "bad_request", f"note up to {MAX_NOTE} characters.")
+    try:
+        contact = svc.set_contact(pubkey, nickname, note)
+    except ValueError as e:
+        _err(400, "bad_request", str(e))
+    return 200, {"ok": True, "contact": contact, "contacts": svc.list_contacts()}, dict(NO_STORE)
+
+
+def _rooms_route(body: dict) -> tuple:
+    """The chat list: add, open, close, set notifications, leave, or show a private room's invite code."""
+    action = body.get("action")
+    if action not in _ROOM_ACTIONS:
+        _err(400, "bad_request", f"action must be {', '.join(_ROOM_ACTIONS)}.")
+    svc = service()
+    try:
+        if action == "join_name":
+            room = svc.join_named_room(_str(body, "name", required=True))
+        elif action == "create_private":
+            room = svc.create_private_room(_str(body, "name") or "")
+        elif action == "join_invite":
+            code = body.get("code")
+            if not isinstance(code, str) or not code.strip() or len(code) > 512:
+                _err(400, "invalid_invite", "Not a valid room invite code.")
+            try:
+                room = svc.join_invite(code)
+            except ValueError as e:
+                if str(e) == "not a valid room invite code":
+                    _err(400, "invalid_invite", "Not a valid room invite code.")
+                raise
+        else:
+            if body.get("room_id") in (None, ""):
+                _err(400, "room_required", "room_id is required.")
+            room_id = _room_id(svc, body.get("room_id"))
+            if action == "invite_code":
+                return 200, {"code": svc.invite_code(room_id)}, dict(NO_STORE)
+            if action in ("leave", "leave_delete"):
+                if room_id == constants.GLOBAL_CHANNEL_ID:
+                    _err(400, "not_removable", "The global room cannot be left; close it instead.")
+                res = svc.leave_room(room_id, delete_history=action == "leave_delete")
+                return 200, {"ok": True, **res, "rooms": _rooms(svc)}, {}
+            if action == "notify":
+                value = body.get("notify_closed")
+                if value not in ("none", "mentions", "all"):
+                    _err(400, "bad_request", "notify_closed must be none, mentions or all.")
+                room = svc.set_room_notify(room_id, value)
+            else:
+                room = svc.set_room_open(room_id, action == "open")
+    except ValueError as e:
+        _state_error(e)
+        _err(400, "bad_request", str(e))
+    return 200, {"ok": True, "room": room, "rooms": _rooms(svc)}, {}
+
+
+def _settings(body: dict) -> tuple:
+    changes = dict(body)
+    unknown = set(changes) - set(_SETTINGS)
+    if unknown:
+        _err(400, "invalid_settings", f"Unknown settings: {', '.join(sorted(unknown))}.")
+    try:
+        service().update_settings(**changes)
+    except ValueError as e:
+        _err(400, "invalid_settings", str(e))
+    return 200, status(), {}
+
+
+_GET = {"/api/chat/status": None, "/api/chat/feed": None, "/api/chat/dms": None, "/api/chat/contacts": None,
+        "/api/chat/search": None, "/api/chat/export": None}
+_POST = {"/api/chat/enable": _enable, "/api/chat/identity": _identity_route, "/api/chat/send": _send,
+         "/api/chat/delete": _delete, "/api/chat/mute": _mute, "/api/chat/settings": _settings, "/api/chat/read": _read,
+         "/api/chat/contacts": _contacts_post, "/api/chat/rooms": _rooms_route}
+
+
+def _route(method: str, path: str, query: str, body: bytes | None) -> tuple:
+    if path not in _GET and path not in _POST:
+        _err(404, "not_found", "Unknown chat route.")
+    allowed = [m for m, table in (("GET", _GET), ("POST", _POST)) if path in table]
+    if method not in allowed:
+        _err(405, "method_not_allowed", f"Use {' or '.join(allowed)}.", {"Allow": ", ".join(allowed)})
+    if method == "GET":
+        if path == "/api/chat/status":
+            return 200, status(), {}
+        if not service().status()["enabled"]:
+            _err(409, "disabled", "Chat is disabled.")
+        q = {k: v[-1] for k, v in urllib.parse.parse_qs(query or "", keep_blank_values=True).items()}
+        if path == "/api/chat/feed":
+            return _feed(q)
+        if path == "/api/chat/contacts":
+            return _contacts_get()
+        if path == "/api/chat/search":
+            return _search(q)
+        if path == "/api/chat/export":
+            return _export(q)
+        return _dms()
+    try:
+        data = json.loads((body or b"{}").decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        _err(400, "bad_request", "Invalid JSON body.")
+    if not isinstance(data, dict):
+        _err(400, "bad_request", "Request body must be a JSON object.")
+    if path != "/api/chat/enable" and not service().status()["enabled"]:
+        _err(409, "disabled", "Chat is disabled.")
+    return _POST[path](data)
+
+
+def handle(method: str, path: str, query: str = "", body: bytes | None = None, log=None) -> tuple[int, dict, dict]:
+    """One /api/chat/* request (already checked by server.py) -> (status, JSON object, extra headers)."""
+    try:
+        return _route(method, path, query, body)
+    except ApiError as e:
+        return e.status, {"detail": redact(e.detail), "code": e.code}, e.headers
+    except RuntimeError:                 # the service was shut down under this request
+        return 503, {"detail": "Chat is restarting; try again.", "code": "unavailable"}, {"Retry-After": "1"}
+    except Exception as e:  # noqa: BLE001
+        if log is not None:
+            log(f"chat {method} {path} failed: {type(e).__name__}: {redact(e)}")
+        return 500, {"detail": "The chat request failed.", "code": "internal"}, {}

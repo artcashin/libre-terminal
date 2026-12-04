@@ -15,6 +15,7 @@
 *.css  text eol=lf
 *.html text eol=lf
 *.json text eol=lf
+*.csv  text eol=lf
 *.md   text eol=lf
 *.txt  text eol=lf
 *.toml text eol=lf

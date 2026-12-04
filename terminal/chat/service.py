@@ -1,0 +1,1787 @@
+"""The opt-in Libre Chat (Nostr), tying the store (local/chat/) to the relay pool.
+
+The chat is off at every launch: `enabled` is session state (never saved) and only `enable()` connects. Every chat in
+the list has a saved open / closed state: the global room (always listed, never removable), named and private rooms
+the owner added, and direct messages (`dms_open`). Each also saves `notify_closed` ("none" | "mentions" | "all";
+`dms_notify_closed` for DMs). A closed chat with "none" has no relay subscription at all (no REQ, no payload, no
+unread count; closed DMs publish no kind 10050); with "mentions" or "all" it stays subscribed in the background,
+stores what arrives and counts unread messages (every one, or only those tagging the owner; for DMs both count every
+message). Reopening resubscribes from the stored cursor. With no chat subscribed the pool holds no relay connection.
+
+One dispatcher thread reads the pool's inbox, validates every event (NIP-01 id, BIP-340 signature, limits), drops
+duplicates with an LRU of recent ids, stores what belongs to an open chat and wakes long-polls through a Condition.
+Security invariant: an id enters the LRU only after its event validated, so a forged copy carrying a real id cannot
+shadow the genuine event. The store lock is never held across network I/O or a Condition wait.
+
+Rooms (room.py): only outer kind-42 wraps tagged with an open room's id are read, one subscription per room (`room` for
+the global room, `room-<id prefix>` for the others). Each wrap is size-checked, rate-capped before decryption while
+live, opened with the room key, and its inner event (message or deletion) is de-duplicated by inner id before the
+per-author flood limiter is charged. Wraps that do not open are dropped silently. Cleartext kind 5 / 42 events are
+never honoured. Private room secrets are sealed at rest (store.py) and registered with the log redactor.
+
+Private messages (dm.py, NIP-17 shaped, Libre Terminal key): gift wraps addressed to the unlocked key are opened by
+the dispatcher; a wrap that does not decrypt (a standard NIP-17 wrap included) only increments an in-memory counter
+(no row, no log), a malformed or spoofed one is dropped. The flood limiter is keyed on the unwrapped seal author, after
+de-duplication. Outgoing messages go to the recipient's kind-10050 inbox relays (discovered on the connected relays,
+else the pool relays) and a self-copy goes to the owner's own inbox relays. Inbox relays outside the pool get one
+short-lived connection per send.
+
+No profile (kind 0), mute list (10000) or moderation kind (43 / 44) is ever published or read: the display name rides
+inside each signed inner room event and DM rumor as ["name", ...], and mutes stay in chat.db.
+"""
+
+import json
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from websockets.sync.client import connect
+
+from . import cards, constants, crypto, dm, events, moderation, room
+from .events import is_hex64
+from .relay import RelayPool, is_auth_required
+from .store import PRIVATE_ROOM_DEFAULT_NAME, ChatStore
+
+ROOM_SUB = "room"                      # the global room's subscription (and cursor) id
+ROOM_SUB_PREFIX = "room-"              # other rooms: "room-" + the first 16 hex characters of the room id
+DM_SUB = "dm"
+DM_RELAYS_SUB = "dm_relays"
+DISCOVERY_PREFIX = "dmr-"
+DISCOVERY_MISS_TTL = 60.0              # seconds a failed inbox lookup is not repeated
+EXTERNAL_OPEN_TIMEOUT = 5
+EXTERNAL_CLOSE_TIMEOUT = 2
+EXTERNAL_MAX_FRAME = 65536
+MAX_NAME_CHARS = constants.MAX_PROFILE_NAME_CHARS
+MAX_WAIT_SEC = 60.0
+_HEX64_ANYCASE = re.compile(r"[0-9a-fA-F]{64}")
+_NAME_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f​-‏ -‮⁦-⁩﻿]")
+MAX_MENTIONS = 16
+MAX_QUERY_CHARS = 200
+_SETTING_KEYS = ("relays", "dm_relays", "pow_min", "dms_open", "dms_notify_closed")
+
+
+def room_sub_id(room_id: str) -> str:
+    return ROOM_SUB if room_id == constants.GLOBAL_CHANNEL_ID else ROOM_SUB_PREFIX + room_id[:16]
+
+
+def room_read_key(room_id: str) -> str:
+    return "read_seq:room" if room_id == constants.GLOBAL_CHANNEL_ID else f"read_seq:room:{room_id}"
+
+
+def clean_profile_name(value) -> str:
+    """A display name from a ["name", ...] tag or the owner: control and direction characters removed, trimmed,
+    at most MAX_NAME_CHARS characters ("" for anything else)."""
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", _NAME_CONTROL.sub("", value)).strip()[:MAX_NAME_CHARS].strip()
+
+
+class RoomSecretsUnreadable(ValueError):
+    """The sealed private room secrets exist but cannot be opened: they are kept as they are, never overwritten."""
+
+    def __init__(self):
+        super().__init__("room secrets unreadable")
+
+
+class ChatService:
+    def __init__(self, chat_dir: Path | None = None, *, backoff_base: float = 2.0, backoff_max: float = 60.0,
+                 on_secret=None):
+        self.store = ChatStore(chat_dir)
+        self._on_secret = on_secret
+        self._backoff_base = backoff_base
+        self._backoff_max = backoff_max
+        self._state_lock = threading.RLock()
+        self._settings = self.store.load_settings()
+        self._room_secrets: dict = {}        # private room id -> 32-byte secret (unsealed in memory only)
+        self._room_keys: dict = {}           # room id -> RoomKey, for every listed room whose key is available
+        self._secrets_state = "ok"           # sealed room secrets: "ok" (loaded), "locked" or "unreadable"
+        self._write_lock = threading.RLock()  # chat list changes vs. writes of relay data (rows, cursors)
+        self._race_hook = None               # tests only: called (stage, key) at the race points of ingestion
+        self._epoch = 0                      # generation of the running pool; its dispatcher drops older frames
+        self._pool_epoch = 0
+        self._sk: bytes | None = None
+        self._pubkey = ""
+        self._pool: RelayPool | None = None
+        self._dispatcher: threading.Thread | None = None
+        self._dispatch_halt: threading.Event | None = None
+        self._stop = threading.Event()
+        self._cond = threading.Condition()
+        self._gen = 0
+        self._dedupe: OrderedDict = OrderedDict()
+        self._dedupe_lock = threading.Lock()
+        self._sub_lock = threading.Lock()
+        self._sub_state: dict = {}           # (relay_url, sub_id) -> {"eose": bool, "max_seen": int, "closed": str}
+        self._discovery: dict = {}           # ad hoc kind-10050 lookups: sub_id -> relay urls still answering
+        self._discovery_authors: dict = {}   # ad hoc kind-10050 lookups: sub_id -> the author looked up
+        self._dm_relay_misses: dict = {}     # pubkey -> monotonic time of the last lookup that found nothing
+        self._flood = moderation.IncomingFloodLimiter()
+        self._room_pre_decrypt = moderation.IncomingFloodLimiter(constants.ROOM_PRE_DECRYPT_MAX,
+                                                                 constants.ROOM_PRE_DECRYPT_WINDOW_SEC)
+        self._dm_pre_decrypt = moderation.IncomingFloodLimiter(constants.DM_PRE_DECRYPT_MAX,
+                                                               constants.DM_PRE_DECRYPT_WINDOW_SEC)
+        self.dropped = 0
+        self.pre_decrypt_dropped = 0         # live wraps refused by the pre-decrypt caps (room and DM)
+        self.dm_decrypt_failed = 0           # gift wraps addressed to the key that did not decrypt (memory only)
+        self.errors = 0
+        self._migrate_store()
+        self._load_room_secrets()
+
+    # ------------------------------------------------------------------ helpers
+    def _check_open(self) -> None:
+        if self._stop.is_set():
+            raise RuntimeError("chat service is shut down")
+
+    def _notify(self) -> None:
+        with self._cond:
+            self._gen += 1
+            self._cond.notify_all()
+
+    def _hook(self, stage: str, key=None) -> None:
+        hook = self._race_hook
+        if hook is not None:
+            hook(stage, key)
+
+    def _seen(self, eid: str):
+        with self._dedupe_lock:
+            if eid in self._dedupe:
+                self._dedupe.move_to_end(eid)
+                return True, self._dedupe[eid]
+            return False, None
+
+    def _remember(self, eid: str, created_at) -> None:
+        with self._dedupe_lock:
+            self._dedupe[eid] = created_at
+            self._dedupe.move_to_end(eid)
+            while len(self._dedupe) > constants.DEDUPE_CACHE_SIZE:
+                self._dedupe.popitem(last=False)
+
+    def _emit(self, *values: str) -> None:
+        if self._on_secret is None:
+            return
+        for value in values:
+            try:
+                self._on_secret(value)
+            except Exception:
+                pass
+
+    def _emit_secret(self, sk: bytes) -> None:
+        self._emit(sk.hex(), crypto.nip19_encode("nsec", sk))
+
+    def _emit_room_secret(self, secret: bytes, name: str = "") -> None:
+        """Register a private room secret with the redactor: raw hex and the invite codes that carry it."""
+        values = [bytes(secret).hex(), room.encode_invite(secret, "")]
+        if name:
+            values.append(room.encode_invite(secret, name))
+        self._emit(*values)
+
+    def _migrate_store(self) -> None:
+        """Earlier versions: drop moderator mutes, and move nothing else (read marks and cursors keep their keys)."""
+        try:
+            self.store.purge_legacy_moderation()
+        except (RuntimeError, OSError):
+            pass
+
+    def _load_room_secrets(self) -> None:
+        """Unseal private room secrets (DPAPI at once; elsewhere once the identity is unlocked) and rebuild room keys."""
+        with self._state_lock:
+            sk = self._sk
+            want = any(r["kind"] == "private" for r in self._settings["rooms"]) or self.store.has_room_secrets()
+        loaded = self.store.load_room_secrets(sk) if want else {}
+        with self._state_lock:
+            if loaded is not None:
+                self._secrets_state = "ok"
+                self._room_secrets = dict(loaded)
+            else:
+                self._secrets_state = "locked" if self.store.room_secrets_locked(sk) else "unreadable"
+            for rid, sec in self._room_secrets.items():
+                name = next((r["name"] for r in self._settings["rooms"] if r["id"] == rid), "")
+                self._emit_room_secret(sec, name)
+            self._rebuild_room_keys()
+
+    def _rebuild_room_keys(self) -> None:
+        """Room keys of every listed room whose key is available (caller holds _state_lock)."""
+        keys = {}
+        for r in self._settings["rooms"]:
+            if r["kind"] == "global":
+                keys[r["id"]] = room.derive_room(constants.ROOM_SEED, constants.GLOBAL_ROOM_SLUG)
+            elif r["kind"] == "named":
+                keys[r["id"]] = room.derive_room(constants.ROOM_SEED, r["name"])
+            else:
+                sec = self._room_secrets.get(r["id"])
+                if sec is None:
+                    continue
+                rk = room.derive_private_room(sec, r["name"])
+                if rk.room_id == r["id"]:
+                    keys[r["id"]] = rk
+        self._room_keys = keys
+
+    def _set_identity(self, sk: bytes) -> None:
+        pub = crypto.get_public_key(sk).hex()
+        with self._state_lock:
+            changed = pub != self._pubkey
+            self._sk = bytes(sk)
+            self._pubkey = pub
+            pool = self._pool
+            locked_rooms = (self._secrets_state == "locked"
+                            or any(r["kind"] == "private" and r["id"] not in self._room_keys
+                                   for r in self._settings["rooms"]))
+        if locked_rooms:
+            self._load_room_secrets()
+        if pool is not None and (changed or locked_rooms):  # start (or re-address) the DM and private room subs
+            pool.set_relays(self._pool_relays())
+            pool.refresh_subscriptions()
+
+    @staticmethod
+    def _active(entry: dict) -> bool:
+        """A room entry is subscribed while open, or closed with notifications kept."""
+        return bool(entry["open"]) or entry.get("notify_closed", "none") != "none"
+
+    def _active_rooms(self) -> list[room.RoomKey]:
+        """Keys of the subscribed rooms, in list order (a private room whose secret is locked is left out)."""
+        with self._state_lock:
+            return [self._room_keys[r["id"]] for r in self._settings["rooms"]
+                    if self._active(r) and r["id"] in self._room_keys]
+
+    def _dms_open(self) -> bool:
+        with self._state_lock:
+            return bool(self._settings["dms_open"])
+
+    def _dms_active(self) -> bool:
+        with self._state_lock:
+            return bool(self._settings["dms_open"]) or self._settings["dms_notify_closed"] != "none"
+
+    def _pool_relays(self) -> list[str]:
+        """Room relays while any chat is subscribed, then the owner's DM inbox relays while direct messages are; none
+        while every chat is closed without notifications."""
+        dms = self._dms_active()
+        with self._state_lock:
+            relays = list(self._settings["relays"]) if (dms or self._active_rooms()) else []
+            inbox = list(self._settings["dm_relays"]) if dms else []
+        return list(dict.fromkeys(relays + inbox))
+
+    def _require_sk(self) -> bytes:
+        with self._state_lock:
+            if self._sk is None:
+                raise ValueError("no unlocked identity")
+            return self._sk
+
+    def _identity_info(self) -> dict:
+        with self._state_lock:
+            pub = self._pubkey
+        return {"pubkey": pub, "npub": crypto.nip19_encode("npub", pub) if pub else ""}
+
+    def room_key(self, room_id: str) -> room.RoomKey | None:
+        with self._state_lock:
+            return self._room_keys.get(room_id)
+
+    def _room_entry(self, room_id: str) -> dict | None:
+        with self._state_lock:
+            return next((dict(r) for r in self._settings["rooms"] if r["id"] == room_id), None)
+
+    def _room_for_sub(self, sub_id: str) -> room.RoomKey | None:
+        """The subscribed room a subscription id belongs to (None once the room is closed, left or unknown)."""
+        for rk in self._active_rooms():
+            if room_sub_id(rk.room_id) == sub_id:
+                return rk
+        return None
+
+    @property
+    def channel_id(self) -> str:
+        """The global room id."""
+        return constants.GLOBAL_CHANNEL_ID
+
+    # ------------------------------------------------------------------ status
+    def status(self) -> dict:
+        fmt = self.store.identity_format()
+        with self._state_lock:
+            unlocked = self._sk is not None
+            running = self._pool is not None
+            settings = json.loads(json.dumps(self._settings))
+            decrypt_failed = self.dm_decrypt_failed
+        try:
+            latest = self.store.latest_seq()
+        except RuntimeError:
+            latest = 0
+        ident = self._identity_info()
+        ident.update({"exists": fmt is not None or unlocked, "format": fmt, "unlocked": unlocked})
+        return {"enabled": running, "running": running, "identity": ident, "relays": self.relay_health(),
+                "rooms": self.list_rooms(), "dms_open": settings["dms_open"],
+                "dms_notify_closed": settings["dms_notify_closed"], "latest_seq": latest,
+                "dropped": self.dropped, "dm_decrypt_failed": decrypt_failed, "settings": settings}
+
+    def list_rooms(self) -> list[dict]:
+        """[{id, kind, name, open, notify_closed, removable, locked, unread, mentions}] in list order; never a room
+        secret. Unread counts follow _room_counts."""
+        with self._state_lock:
+            rows = [dict(r) for r in self._settings["rooms"]]
+            keys = set(self._room_keys)
+        out = []
+        for r in rows:
+            unread, mentions = self._room_counts(r, r["id"] in keys)
+            out.append({"id": r["id"], "kind": r["kind"], "name": r["name"], "open": bool(r["open"]),
+                        "notify_closed": r["notify_closed"], "removable": r["kind"] != "global",
+                        "locked": r["id"] not in keys, "unread": unread, "mentions": mentions})
+        return out
+
+    def relay_health(self) -> list[dict]:
+        with self._state_lock:
+            pool = self._pool
+        urls = self._pool_relays()
+        live = pool.status() if pool else {}
+        with self._sub_lock:
+            subs = {k: dict(v) for k, v in self._sub_state.items()}
+        out = []
+        for url in urls:
+            h = dict(live.get(url) or {"url": url, "state": "down", "connected": False, "since": 0, "reconnects": 0,
+                                       "failures": 0, "last_error": "", "last_notice": "", "auth": "none"})
+            mine = [v for (u, _), v in subs.items() if u == url]
+            h["eose"] = bool(h["connected"] and mine and all(v["eose"] for v in mine))
+            h["closed"] = next((v["closed"] for v in mine if v["closed"]), "")
+            out.append(h)
+        return out
+
+    # ------------------------------------------------------------------ lifecycle
+    def enable(self, passphrase: str | None = None) -> dict:
+        """Turn the chat on for this session (never saved): unlock the identity when possible (read-only without one)
+        and connect to the relays of the open chats."""
+        self._check_open()
+        with self._state_lock:
+            if self._sk is None and self.store.identity_format() is not None:
+                if self.store.identity_format() == "dpapi" or passphrase:
+                    sk = self.store.load_identity(passphrase)
+                    if sk is not None:
+                        self._emit_secret(sk)
+                        self._set_identity(sk)
+            self._start_pool()
+        return self.status()
+
+    def disable(self) -> dict:
+        self._check_open()
+        self._stop_pool()
+        return self.status()
+
+    def shutdown(self) -> None:
+        """Stop everything: wake blocked long-polls at once, close relay connections and the store. Idempotent."""
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        with self._cond:
+            self._gen += 1
+            self._cond.notify_all()
+        self._stop_pool()
+        with self._state_lock:
+            self._sk = None
+            self._room_secrets = {}
+            self._room_keys = {}
+        self.store.close()
+
+    def _start_pool(self) -> None:
+        if self._pool is not None:
+            return
+        pool = RelayPool(subscriptions=self._subscriptions_for, signer=self._sign_auth,
+                         backoff_base=self._backoff_base, backoff_max=self._backoff_max)
+        halt = threading.Event()
+        with self._sub_lock:
+            self._epoch += 1
+            epoch = self._epoch
+            self._sub_state.clear()
+        disp = threading.Thread(target=self._dispatch_loop, args=(pool, halt, epoch), name="chat-dispatch",
+                                daemon=True)
+        self._pool, self._dispatcher, self._dispatch_halt, self._pool_epoch = pool, disp, halt, epoch
+        disp.start()
+        pool.set_relays(self._pool_relays())
+
+    def _stop_pool(self) -> None:
+        with self._state_lock:
+            pool, disp, halt, epoch = self._pool, self._dispatcher, self._dispatch_halt, self._pool_epoch
+            self._pool = self._dispatcher = self._dispatch_halt = None
+        if halt is not None:
+            halt.set()
+        if pool is not None:
+            pool.stop(3.0)
+        if disp is not None:
+            disp.join(3.0)
+        self._hook("pool-stopped")
+        with self._sub_lock:
+            if self._epoch == epoch:        # a pool enable() started meanwhile keeps its subscription state
+                self._sub_state.clear()
+                self._discovery.clear()
+                self._discovery_authors.clear()
+
+    def _resubscribe(self) -> None:
+        """After the chat list or the relays changed: connect to (or drop) relays, then CLOSE and re-send every REQ."""
+        with self._state_lock:
+            pool = self._pool
+        if pool is not None:
+            pool.set_relays(self._pool_relays())
+            pool.refresh_subscriptions()
+        self._notify()
+
+    # ------------------------------------------------------------------ relay callbacks
+    def _sign_auth(self, relay_url: str, challenge: str):
+        with self._state_lock:
+            sk = self._sk
+        if sk is None:
+            return None
+        return events.build_auth_event(sk, relay_url, challenge)
+
+    def _subscriptions_for(self, relay_url: str) -> list:
+        return self._build_subscriptions(relay_url)
+
+    def _cursor(self, relay_url: str, sub_id: str):
+        try:
+            return self.store.get_cursor(relay_url, sub_id)
+        except RuntimeError:
+            return None
+
+    def _build_subscriptions(self, relay_url: str) -> list:
+        """[(sub_id, [filters])] sent on every (re)connect, for subscribed chats only. Each subscribed room (outer kind-42 wraps
+        tagged with its id only; deletions travel inside them) resumes RESUME_OVERLAP_SEC before the relay's cursor;
+        subscribed private messages DM_RESUME_OVERLAP_SEC before it (gift wraps are dated up to two days back). A relay that
+        is only a DM inbox carries no room subscription; nothing private is asked for while the key is locked."""
+        dms = self._dms_active()
+        with self._state_lock:
+            pubkey = self._pubkey
+            inbox_only = relay_url in self._settings["dm_relays"] and relay_url not in self._settings["relays"]
+        subs = []
+        if not inbox_only:
+            for rk in self._active_rooms():
+                sub_id = room_sub_id(rk.room_id)
+                last = self._cursor(relay_url, sub_id)
+                wraps = {"kinds": [constants.KIND_CHANNEL_MESSAGE], "#e": [rk.room_id], "limit": constants.REQ_LIMIT}
+                if last is not None:
+                    wraps["since"] = max(0, last - constants.RESUME_OVERLAP_SEC)
+                subs.append((sub_id, [wraps]))
+        if pubkey and dms:
+            last = self._cursor(relay_url, DM_SUB)
+            wraps = {"kinds": [constants.KIND_GIFT_WRAP], "#p": [pubkey], "limit": constants.REQ_LIMIT}
+            if last is not None:
+                wraps["since"] = max(0, last - constants.DM_RESUME_OVERLAP_SEC)
+            subs.append((DM_SUB, [wraps]))
+            subs.append((DM_RELAYS_SUB, [{"kinds": [constants.KIND_DM_RELAYS], "authors": [pubkey], "limit": 5}]))
+        return subs
+
+    # ------------------------------------------------------------------ inbound
+    def _dispatch_loop(self, pool: RelayPool, halt: threading.Event, epoch: int = 0) -> None:
+        while not (halt.is_set() or self._stop.is_set()):
+            item = pool.recv(0.2)
+            if item is None:
+                continue
+            try:
+                self._on_message(*item, epoch=epoch)
+            except RuntimeError:
+                if self._stop.is_set():
+                    return
+                self.errors += 1
+            except Exception:
+                self.errors += 1
+
+    def _on_message(self, relay_url: str, msg: list, size: int, epoch: int | None = None) -> None:
+        if epoch is not None and epoch != self._epoch:
+            return                              # a frame of a pool stopped since: its subscriptions are gone
+        typ = msg[0]
+        if typ == "_CONNECTED":
+            sub_ids = msg[1] if len(msg) > 1 and isinstance(msg[1], list) else []
+            with self._sub_lock:
+                if epoch is not None and epoch != self._epoch:
+                    return
+                for key in [k for k in self._sub_state if k[0] == relay_url]:
+                    del self._sub_state[key]
+                for sub_id in sub_ids:
+                    self._sub_state[(relay_url, sub_id)] = {"eose": False, "max_seen": 0, "closed": "", "backfill": 0}
+        elif typ == "EVENT":
+            if len(msg) >= 3 and isinstance(msg[1], str):
+                self._ingest(relay_url, msg[1], msg[2], size)
+            else:
+                self.dropped += 1
+        elif typ == "EOSE":
+            if len(msg) >= 2 and isinstance(msg[1], str):
+                with self._sub_lock:
+                    st = self._sub_state.get((relay_url, msg[1]))
+                    if st is not None:
+                        st["eose"] = True
+                        ts = st["max_seen"]
+                if st is None:
+                    self._discovery_answered(relay_url, msg[1])
+                    return
+                if ts:
+                    self._write_cursor(relay_url, msg[1], ts)
+                self._notify()
+        elif typ == "OK":
+            if len(msg) >= 3 and is_hex64(msg[1]) and isinstance(msg[2], bool):
+                self.store.record_ack(msg[1], relay_url, msg[2], msg[3] if len(msg) > 3 else "")
+        elif typ == "CLOSED":
+            with self._sub_lock:
+                st = self._sub_state.get((relay_url, msg[1]))
+                if st is not None:
+                    st["closed"] = str(msg[2])[:200] if len(msg) > 2 else "closed"
+            if st is None:
+                self._discovery_answered(relay_url, msg[1])
+
+    def _discovery_answered(self, relay_url: str, sub_id) -> None:
+        with self._sub_lock:
+            waiting = self._discovery.get(sub_id)
+            if waiting is None or relay_url not in waiting:
+                return
+            waiting.discard(relay_url)
+        self._notify()
+
+    def _live(self, relay_url: str, sub_id: str) -> bool:
+        """True once the subscription reached EOSE (or is unknown): backfill before EOSE is bounded by the REQ limit
+        instead, so a reconnect that replays a busy history is not mistaken for a flood. A relay that sends more than
+        the REQ limit (plus a margin) without EOSE is treated as live from then on."""
+        with self._sub_lock:
+            st = self._sub_state.get((relay_url, sub_id))
+            return st is None or st["eose"] or st["backfill"] > constants.REQ_LIMIT + constants.BACKFILL_MARGIN
+
+    def _count_backfill(self, relay_url: str, sub_id: str) -> None:
+        with self._sub_lock:
+            st = self._sub_state.get((relay_url, sub_id))
+            if st is not None and not st["eose"]:
+                st["backfill"] += 1
+
+    def _room_live(self, room_id: str) -> bool:
+        """The room is still listed, subscribed and keyed (checked again right before its data is written)."""
+        with self._state_lock:
+            entry = next((r for r in self._settings["rooms"] if r["id"] == room_id), None)
+            return entry is not None and self._active(entry) and room_id in self._room_keys
+
+    def _sub_live(self, sub_id: str) -> bool:
+        if sub_id == ROOM_SUB or sub_id.startswith(ROOM_SUB_PREFIX):
+            return self._room_for_sub(sub_id) is not None
+        if sub_id in (DM_SUB, DM_RELAYS_SUB):
+            return self._dms_active()
+        return False
+
+    def _write_cursor(self, relay_url: str, sub_id: str, created_at: int) -> None:
+        """Save a cursor unless its chat was closed or left meanwhile (under the write lock, like leave_room)."""
+        self._hook("cursor", sub_id)
+        with self._write_lock:
+            if self._sub_live(sub_id):
+                self.store.update_cursor(relay_url, sub_id, created_at)
+
+    def _ingest(self, relay_url: str, sub_id: str, ev, size: int) -> None:
+        eid = ev.get("id") if isinstance(ev, dict) else None
+        if isinstance(eid, str):
+            hit, ts = self._seen(eid)
+            if hit:                     # already validated once; the copy itself is not trusted
+                if ts is not None:
+                    self._track(relay_url, sub_id, ts)
+                return
+        self._count_backfill(relay_url, sub_id)
+        if sub_id == ROOM_SUB or sub_id.startswith(ROOM_SUB_PREFIX):
+            rk = self._room_for_sub(sub_id)
+            if rk is None:              # a room closed or left since the REQ: nothing of it is read
+                self.dropped += 1
+                return
+            self._ingest_room(relay_url, sub_id, ev, size, rk)
+            return
+        if sub_id in (DM_SUB, DM_RELAYS_SUB) and not self._dms_active():
+            self.dropped += 1           # direct messages closed (without notifications) since the REQ
+            return
+        if sub_id == DM_SUB and self._live(relay_url, sub_id) and not self._dm_pre_decrypt.allow("dm", DM_SUB):
+            self.pre_decrypt_dropped += 1   # live gift-wrap cap, before any signature check or decryption
+            self.dropped += 1
+            return
+        ok, _why = events.validate_event(ev, raw_bytes_len=size or None)
+        if not ok:
+            self.dropped += 1
+            return
+        accepted = self._handle_event(relay_url, sub_id, ev)
+        if accepted is None:            # not final (locked key, chat closed meanwhile, wrong subscription): forgotten
+            self.dropped += 1
+            return
+        self._remember(eid, ev["created_at"] if accepted else None)   # only after validation
+        if accepted:
+            self._track(relay_url, sub_id, ev["created_at"])
+        else:
+            self.dropped += 1
+
+    def _ingest_room(self, relay_url: str, sub_id: str, ev, size: int, rk: room.RoomKey) -> None:
+        """One outer room wrap: kind and size, live pre-decrypt cap, proof of work, unwrap (outer signature, decrypt,
+        inner validation, same room, close in time), inner de-duplication, per-author flood cap, dispatch."""
+        if not isinstance(ev, dict) or ev.get("kind") != constants.KIND_CHANNEL_MESSAGE:
+            self.dropped += 1
+            return
+        if not size:
+            try:
+                size = len(json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            except (TypeError, ValueError, RecursionError):
+                self.dropped += 1
+                return
+        if size > constants.ROOM_MAX_OUTER_BYTES:
+            self.dropped += 1
+            return
+        live = self._live(relay_url, sub_id)
+        if live and not self._room_pre_decrypt.allow("room", rk.room_id):
+            self.pre_decrypt_dropped += 1   # not remembered: the genuine event may come again later
+            self.dropped += 1
+            return
+        with self._state_lock:
+            pow_min = self._settings["pow_min"]
+        if pow_min > 0 and not moderation.check_pow(ev, pow_min):
+            self.dropped += 1
+            return
+        try:
+            res = room.unwrap_room_event(rk, ev, raw_bytes_len=size)
+        except room.RoomDecryptError:
+            self._remember(ev["id"], None)  # its outer signature verified: a replay is skipped cheaply
+            self.dropped += 1
+            return
+        except room.RoomInvalidError:
+            self.dropped += 1
+            return
+        inner = res["inner"]
+        hit, _ = self._seen(inner["id"])
+        if hit or self.store.get_event(inner["id"]) is not None:
+            self._remember(ev["id"], ev["created_at"])      # a re-wrapped copy: no flood charge, nothing new
+            self._track(relay_url, sub_id, ev["created_at"])
+            return
+        kind = inner["kind"]
+        if (live and kind in (constants.KIND_CHANNEL_MESSAGE, constants.KIND_DELETE)
+                and not self._flood.allow("room", inner["pubkey"])):
+            self._remember(ev["id"], None)
+            self.dropped += 1
+            return
+        if kind == constants.KIND_CHANNEL_MESSAGE:
+            accepted = self._on_room_message(inner, rk, res["outer_id"], res["outer_pubkey"], res["reply_to"])
+        else:
+            accepted = self._on_deletion(inner, rk, res["outer_id"], res["outer_pubkey"])
+        if accepted is None:            # the room was closed or left meanwhile: nothing stored, nothing remembered
+            self.dropped += 1
+            return
+        self._remember(ev["id"], ev["created_at"] if accepted else None)
+        if accepted:
+            self._remember(inner["id"], None)
+            self._track(relay_url, sub_id, ev["created_at"])
+        else:
+            self.dropped += 1
+
+    def _track(self, relay_url: str, sub_id: str, created_at: int) -> None:
+        """Cursor bookkeeping: during backfill remember the newest created_at (saved at EOSE); afterwards save it."""
+        with self._sub_lock:
+            st = self._sub_state.get((relay_url, sub_id))
+            if st is None:
+                return
+            if not st["eose"]:
+                st["max_seen"] = max(st["max_seen"], created_at)
+                return
+        self._write_cursor(relay_url, sub_id, created_at)
+
+    def _handle_event(self, relay_url: str, sub_id: str, ev: dict) -> bool | None:
+        """A validated event not seen before. -> True when it belongs to the subscription (stored or applied), False
+        when refused for good, None when not final (not remembered: the genuine copy may come on its subscription)."""
+        if ev["kind"] == constants.KIND_DM_RELAYS:
+            return self._on_dm_relays(ev) if self._dm_relays_wanted(sub_id, ev["pubkey"]) else None
+        if sub_id == DM_SUB and ev["kind"] == constants.KIND_GIFT_WRAP:
+            return self._on_gift_wrap(ev, self._live(relay_url, sub_id))
+        return None                          # cleartext room and deletion kinds, profiles and lists are never honoured
+
+    def _dm_relays_wanted(self, sub_id: str, author: str) -> bool:
+        """kind 10050 only where it was asked for: the owner's own list while direct messages are subscribed, or an
+        inbox lookup for that author."""
+        if sub_id == DM_RELAYS_SUB:
+            with self._state_lock:
+                own = self._pubkey
+            return bool(own) and author == own and self._dms_active()
+        if sub_id.startswith(DISCOVERY_PREFIX):
+            with self._sub_lock:
+                return sub_id in self._discovery and self._discovery_authors.get(sub_id) == author
+        return False
+
+    # ------------------------------------------------------------------ local mutes (never published)
+    def _mutes(self) -> list:
+        try:
+            return self.store.list_mutes(moderation.MUTE_SOURCE)
+        except RuntimeError:
+            return []
+
+    def _visible(self, rows: list) -> list:
+        mutes = self._mutes()
+        if not mutes:
+            return rows
+        return [r for r in rows if not moderation.is_event_muted(r, mutes)]
+
+    @staticmethod
+    def _clean_mute(target_type: str, target) -> str:
+        if target_type in ("pubkey", "event"):
+            if not is_hex64(target):
+                raise ValueError(f"{target_type} must be 64 lowercase hex characters")
+            return target
+        if target_type == "word":
+            w = moderation.clean_word(target)
+            if not w:
+                raise ValueError(f"word must be 1 to {moderation.MAX_WORD_CHARS} characters")
+            return w
+        raise ValueError("target_type must be pubkey, event or word")
+
+    def _unlocked_sk(self):
+        with self._state_lock:
+            return self._sk
+
+    def add_mute(self, target_type: str, target: str, reason: str = "") -> list[dict]:
+        """Add one of the owner's mutes (pubkey, event or word). Local only: nothing is published."""
+        self._check_open()
+        target = self._clean_mute(target_type, target)
+        reason = reason[:256] if isinstance(reason, str) else ""
+        self.store.set_mute(moderation.MUTE_SOURCE, target_type, target, reason)
+        self._notify()
+        return self.store.list_mutes(moderation.MUTE_SOURCE)
+
+    def remove_mute(self, target_type: str, target: str) -> list[dict]:
+        """Remove one of the owner's mutes. Local only: nothing is published."""
+        self._check_open()
+        target = self._clean_mute(target_type, target)
+        self.store.remove_mute(moderation.MUTE_SOURCE, target_type, target)
+        self._notify()
+        return self.store.list_mutes(moderation.MUTE_SOURCE)
+
+    def _learn_name(self, pubkey: str, tags, created_at: int) -> None:
+        """Keep the newest display name an author signed into a room event or sealed into a DM rumor."""
+        name = next((clean_profile_name(t[1]) for t in tags or []
+                     if isinstance(t, list) and len(t) >= 2 and t[0] == "name"), "")
+        if not name:
+            return
+        with self._state_lock:
+            if pubkey == self._pubkey:
+                return
+        if self.store.upsert_profile(pubkey, name, "", created_at):
+            self._notify()
+
+    def _on_gift_wrap(self, ev: dict, live: bool = True) -> bool:
+        """Open a gift wrap. Undecryptable: counted in memory only (no row, no log); True, so its id is remembered and a
+        replay is not counted twice. Invalid or spoofed: dropped. A rumor already seen is not charged to the flood
+        limiter, which is keyed on the seal author (the one-time wrap key says nothing about the sender)."""
+        with self._state_lock:
+            sk = self._sk
+        if sk is None:
+            return None                         # not final: the same wrap is read once the key is unlocked
+        try:
+            res = dm.unwrap_dm(sk, ev)
+        except dm.DMDecryptError:
+            with self._state_lock:
+                self.dm_decrypt_failed += 1
+            return True
+        except dm.DMInvalidError:
+            return False
+        rumor = res["rumor"]
+        hit, _ = self._seen(rumor["id"])
+        if hit or self.store.get_event(rumor["id"]) is not None:
+            return True
+        if live and not self._flood.allow("dm", res["seal_pubkey"]):
+            return False
+        self._hook("dm")
+        with self._write_lock:
+            if not self._dms_active():          # direct messages closed meanwhile
+                return None
+            self._hook("dm-locked")
+            self._learn_name(rumor["pubkey"], rumor["tags"], rumor["created_at"])
+            seq = self.store.insert_event(rumor, scope="dm", peer=res["peer"], reply_to=res["reply_to"])
+        self._remember(rumor["id"], None)
+        if seq:
+            self._notify()
+        return True
+
+    def _on_dm_relays(self, ev: dict) -> bool:
+        """kind 10050: keep the newest inbox relay list per author (meta dm_relays:<pubkey>)."""
+        urls = []
+        for t in ev["tags"]:
+            if len(t) >= 2 and t[0] == "relay":
+                try:
+                    u = events.validate_relay_url(t[1])
+                except ValueError:
+                    continue
+                if u not in urls:
+                    urls.append(u)
+            if len(urls) >= constants.MAX_DM_RELAYS:
+                break
+        key = f"dm_relays:{ev['pubkey']}"
+        old = self._load_dm_relays(ev["pubkey"])
+        if old is not None and old["updated_at"] >= ev["created_at"]:
+            return True
+        self.store.set_meta(key, json.dumps({"relays": urls, "updated_at": ev["created_at"]}, separators=(",", ":")))
+        with self._state_lock:
+            self._dm_relay_misses.pop(ev["pubkey"], None)
+        self._notify()
+        return True
+
+    def _load_dm_relays(self, pubkey: str):
+        try:
+            raw = self.store.get_meta(f"dm_relays:{pubkey}")
+        except RuntimeError:
+            return None
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            relays = [u for u in data["relays"] if isinstance(u, str)]
+            return {"relays": relays[:constants.MAX_DM_RELAYS], "updated_at": int(data["updated_at"])}
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def _on_room_message(self, ev: dict, rk: room.RoomKey, outer_id: str = "", outer_pubkey: str = "",
+                         reply_to=None) -> bool:
+        """An unwrapped inner kind 42 of a subscribed room (its root was checked by room.unwrap_room_event). None when
+        the room was closed or left meanwhile."""
+        self._hook("room", rk.room_id)
+        with self._write_lock:
+            if not self._room_live(rk.room_id):
+                return None
+            self._hook("room-locked", rk.room_id)
+            self._learn_name(ev["pubkey"], ev["tags"], ev["created_at"])
+            inserted = self.store.insert_event(ev, scope="room", peer=rk.room_id, reply_to=reply_to,
+                                               outer_id=outer_id, outer_pubkey=outer_pubkey)
+        if inserted:
+            self._notify()
+        return True
+
+    def _on_deletion(self, ev: dict, rk: room.RoomKey, outer_id: str = "", outer_pubkey: str = "") -> bool:
+        """An unwrapped inner kind 5: marks the author's own targets deleted (the room root e tag is not a target).
+        None when the room was closed or left meanwhile."""
+        self._hook("room", rk.room_id)
+        with self._write_lock:
+            if not self._room_live(rk.room_id):
+                return None
+            affected = []
+            for t in ev["tags"]:
+                if len(t) >= 2 and t[0] == "e" and is_hex64(t[1]) and not (len(t) >= 4 and t[3] == "root"):
+                    affected += self.store.mark_deleted(t[1], ev["pubkey"])
+            in_room = any(scope == "room" and peer == rk.room_id for scope, peer in affected)
+            self.store.insert_event(ev, scope="room" if in_room else "deletion", peer=rk.room_id if in_room else "",
+                                    outer_id=outer_id, outer_pubkey=outer_pubkey)
+        if affected:
+            self._notify()
+        return True
+
+    # ------------------------------------------------------------------ long-poll
+    def wait_for_events(self, cursor: int = 0, wait_sec: float = 0.0, scope: str = "all", peer: str = "",
+                        limit: int = 200) -> dict:
+        """Rows with seq > cursor; when there are none, wait up to wait_sec (max 60) for new ones."""
+        try:
+            cursor = max(0, int(cursor))
+            wait = max(0.0, min(float(wait_sec), MAX_WAIT_SEC))
+            limit = max(1, min(int(limit), 1000))
+        except (TypeError, ValueError):
+            raise ValueError("invalid poll arguments") from None
+        deadline = time.monotonic() + wait
+        while True:
+            with self._cond:
+                gen = self._gen
+            if self._stop.is_set():
+                return self._poll_result([], cursor)
+            try:
+                rows = self.store.query_events(cursor, scope, peer, limit)
+            except RuntimeError:            # store closed by shutdown
+                return self._poll_result([], cursor)
+            if rows:
+                cursor = rows[-1]["seq"]     # past hidden rows too, so a poller never spins on a muted row
+                visible = self._visible(rows)
+                if visible:
+                    return self._poll_result(visible, cursor)
+                continue
+            with self._cond:
+                while self._gen == gen and not self._stop.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return self._poll_result([], cursor)
+                    self._cond.wait(remaining)
+
+    def _poll_result(self, rows: list, cursor: int) -> dict:
+        profiles = {}
+        if rows:
+            try:
+                profiles = self.store.get_profiles({r["pubkey"] for r in rows})
+            except RuntimeError:
+                profiles = {}
+        return {"events": rows, "cursor": max(cursor, rows[-1]["seq"]) if rows else cursor, "profiles": profiles}
+
+    # ------------------------------------------------------------------ identity
+    def _parse_secret(self, secret, passphrase) -> tuple[bytes, int]:
+        if not isinstance(secret, str):
+            raise ValueError("invalid secret key")
+        s = secret.strip()
+        low = s.lower()
+        try:
+            if low.startswith("nsec1"):
+                hrp, sk = crypto.nip19_decode(s)
+                if hrp != "nsec":
+                    raise ValueError
+                sec = 0
+            elif low.startswith("ncryptsec1"):
+                if not passphrase:
+                    raise ValueError
+                sk, sec = crypto.nip49_decrypt(s, passphrase)
+            elif _HEX64_ANYCASE.fullmatch(s):
+                sk = bytes.fromhex(s)
+                sec = 0
+            else:
+                raise ValueError
+            crypto.get_public_key(sk)
+        except (ValueError, TypeError):
+            raise ValueError("invalid secret key or passphrase") from None
+        return sk, sec
+
+    def _store_new_identity(self, sk: bytes, passphrase, replace: bool, *, key_security: int = 1) -> dict:
+        self._check_open()
+        if not replace and self.store.identity_format() is not None:
+            raise ValueError("an identity already exists")
+        with self._write_lock:
+            with self._state_lock:
+                state, kept = self._secrets_state, dict(self._room_secrets)
+            reseal = self.store.room_secrets_sealed_by_identity() and state != "unreadable"
+            if reseal and state == "locked":
+                raise ValueError("unlock the identity first: private room secrets are sealed under it")
+            self._emit_secret(sk)
+            self.store.save_identity(sk, passphrase)
+            self.store.set_meta("key_security", str(key_security))
+            if reseal:                          # sealed under the old key: seal them again under the new one
+                self.store.save_room_secrets(kept, sk)
+            self._set_identity(sk)
+        return self._identity_info()
+
+    def generate_identity(self, passphrase: str | None = None, *, replace: bool = False) -> dict:
+        return self._store_new_identity(crypto.generate_secret_key(), passphrase, replace, key_security=1)
+
+    def import_identity(self, secret: str, passphrase: str | None = None, *, replace: bool = False) -> dict:
+        """nsec, 64 hex characters, or ncryptsec (decrypted with passphrase). Stored like a generated key."""
+        sk, sec = self._parse_secret(secret, passphrase)
+        return self._store_new_identity(sk, passphrase, replace, key_security=sec)
+
+    def unlock_identity(self, passphrase: str | None) -> dict:
+        self._check_open()
+        sk = self.store.load_identity(passphrase)
+        if sk is None:
+            raise ValueError("no identity")
+        self._emit_secret(sk)
+        self._set_identity(sk)
+        return self._identity_info()
+
+    def export_identity(self, passphrase: str) -> dict:
+        """The unlocked key as a NIP-49 ncryptsec encrypted with passphrase (never in plain text)."""
+        if not isinstance(passphrase, str) or len(passphrase) < 8:
+            raise ValueError("passphrase must be at least 8 characters")
+        sk = self._require_sk()
+        sec_raw = self.store.get_meta("key_security", "1")
+        sec = int(sec_raw) if str(sec_raw) in ("0", "1", "2") else 1
+        return {"ncryptsec": crypto.nip49_encrypt(sk, passphrase, key_security=sec), **self._identity_info()}
+
+    # ------------------------------------------------------------------ outbound
+    def _publish(self, ev: dict) -> dict:
+        with self._state_lock:
+            pool = self._pool
+        if pool is None:
+            return {}
+        res = pool.publish(ev, timeout=constants.PUBLISH_WAIT_SEC)
+        for url, st in res.items():
+            if st["status"] != "pending":
+                try:
+                    self.store.record_ack(ev["id"], url, st["status"] == "ok", st["message"])
+                except RuntimeError:
+                    pass
+        return res
+
+    def update_profile(self, name: str) -> dict:
+        """Set the owner's display name. Local: nothing is published; the name rides inside each message sent."""
+        self._check_open()
+        if not isinstance(name, str):
+            raise ValueError("name must be text")
+        if len(name.strip()) > MAX_NAME_CHARS:
+            raise ValueError(f"name up to {MAX_NAME_CHARS} characters")
+        clean = clean_profile_name(name)
+        self._require_sk()
+        with self._state_lock:
+            me = self._pubkey
+        self.store.set_own_profile_name(me, clean)
+        self._notify()
+        return {"pubkey": me, "name": clean}
+
+    def my_name(self) -> str:
+        with self._state_lock:
+            me = self._pubkey
+        if not me:
+            return ""
+        try:
+            return (self.store.get_profiles([me]).get(me) or {}).get("name", "")
+        except RuntimeError:
+            return ""
+
+    def _name_tags(self) -> list:
+        name = self.my_name()
+        return [["name", name]] if name else []
+
+    @staticmethod
+    def _mention_tags(mentions, tagged) -> list:
+        """["p", pubkey, ""] for each mentioned key (at most MAX_MENTIONS, deduplicated) not already in tagged."""
+        if mentions is None:
+            return []
+        if not isinstance(mentions, (list, tuple)) or len(mentions) > MAX_MENTIONS or not all(
+                is_hex64(m) for m in mentions):
+            raise ValueError(f"mentions must be up to {MAX_MENTIONS} public keys of 64 lowercase hex characters")
+        seen = set(tagged)
+        out = []
+        for m in mentions:
+            if m not in seen:
+                seen.add(m)
+                out.append(["p", m, ""])
+        return out
+
+    def _sendable_room(self, room_id: str | None) -> room.RoomKey:
+        """The key of an open room to post in (default: the global room)."""
+        rid = constants.GLOBAL_CHANNEL_ID if room_id is None else room_id
+        if not is_hex64(rid):
+            raise ValueError("room_id must be 64 lowercase hex characters")
+        entry = self._room_entry(rid)
+        if entry is None:
+            raise ValueError("unknown room")
+        if not entry["open"]:
+            raise ValueError("room is closed")
+        rk = self.room_key(rid)
+        if rk is None:
+            raise ValueError("room is locked: unlock the identity")
+        return rk
+
+    def send_room_message(self, content: str, reply_to: str | None = None, extra_tags=None, pow_bits: int = 0,
+                          mentions=None, *, room_id: str | None = None) -> dict:
+        """Sign the inner kind 42 (carrying the owner's name), wrap it for the room (default: the global room) and
+        publish the wrap. -> {event (inner), outer, seq, relays}."""
+        self._check_open()
+        sk = self._require_sk()
+        with self._state_lock:
+            if self._pool is None:
+                raise ValueError("chat is not enabled")
+        rk = self._sendable_room(room_id)
+        if not any(h["connected"] for h in self.relay_health()):
+            raise ConnectionError("Disconnected from all relays")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("empty message")
+        try:
+            size = len(content.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ValueError("message is not valid text") from None
+        if size > constants.MAX_CONTENT_BYTES:
+            raise ValueError(f"message longer than {constants.MAX_CONTENT_BYTES} bytes")
+        tags = []
+        if extra_tags is not None:
+            if not isinstance(extra_tags, list) or not all(
+                    isinstance(t, list) and t and all(isinstance(x, str) for x in t) for t in extra_tags):
+                raise ValueError("extra tags must be lists of strings")
+            if any(t[0] == "client" for t in extra_tags):
+                raise ValueError("client tags are not allowed")
+            tags = [list(t) for t in extra_tags if t[0] != "name"]
+        reply_pubkey = None
+        if reply_to is not None:
+            if not is_hex64(reply_to):
+                raise ValueError("invalid reply id")
+            target = self.store.get_event(reply_to)
+            reply_pubkey = target["pubkey"] if target else None
+        tagged = [t[1] for t in tags if len(t) >= 2 and t[0] == "p"] + ([reply_pubkey] if reply_pubkey else [])
+        tags += self._mention_tags(mentions, tagged) + self._name_tags()
+        ev = events.build_channel_message(sk, rk.room_id, content, reply_to=reply_to,
+                                          reply_pubkey=reply_pubkey, extra_tags=tags)
+        ok, why = events.validate_event(ev)
+        if not ok:
+            raise ValueError(f"message not sendable: {why}")
+        try:
+            outer = room.wrap_room_event(rk, sk, ev, pow_bits=pow_bits)
+        except ValueError as e:
+            raise ValueError(f"message not sendable: {e}") from None
+        self._remember(ev["id"], ev["created_at"])
+        self._remember(outer["id"], outer["created_at"])
+        seq = self.store.insert_event(ev, scope="room", peer=rk.room_id, reply_to=reply_to,
+                                      outer_id=outer["id"], outer_pubkey=outer["pubkey"])
+        self._notify()
+        acks = self._publish(outer)
+        self._record_acks(ev["id"], acks)
+        return {"event": ev, "outer": outer, "seq": seq, "relays": acks}
+
+    def _record_acks(self, event_id: str, acks: dict) -> None:
+        """Relay answers to a wrap, recorded under the inner id too (the id the client knows)."""
+        for url, st in acks.items():
+            if st["status"] != "pending":
+                try:
+                    self.store.record_ack(event_id, url, st["status"] == "ok", st["message"])
+                except RuntimeError:
+                    pass
+
+    def delete_message(self, event_id: str, reason: str = "", *, room_id: str | None = None) -> dict:
+        """Delete one of the owner's room messages: a wrapped inner kind 5 in its room (the stored row's room, else
+        room_id, else the global room) plus a clear kind 5 of the wrap signed by the wrap's one-time key."""
+        self._check_open()
+        sk = self._require_sk()
+        if not is_hex64(event_id):
+            raise ValueError("invalid event id")
+        if not isinstance(reason, str) or len(reason.encode("utf-8", "replace")) > constants.MAX_CONTENT_BYTES:
+            raise ValueError("invalid reason")
+        with self._state_lock:
+            me = self._pubkey
+        row = self.store.get_event(event_id)
+        if row is not None and row["pubkey"] != me:
+            raise ValueError("only your own messages can be deleted")
+        if row is not None and row["scope"] == "room" and is_hex64(row["peer"]):
+            if room_id is not None and room_id != row["peer"]:
+                raise ValueError("the message belongs to another room")
+            room_id = row["peer"]
+        rk = self._sendable_room(room_id)
+        ev = events.build_delete(sk, [event_id], reason, channel_id=rk.room_id)
+        outer = room.wrap_room_event(rk, sk, ev)
+        outer_id, outer_pub = self.store.get_outer_ref(event_id)
+        outer_del = None
+        if is_hex64(outer_id):
+            # the wrap itself: a plain kind 5 signed by the wrap's one-time key (derivable from the author key and the
+            # message id alone, so any device of the author can send it), with an empty reason
+            eph_sk = room.derive_ephemeral_key(sk, event_id)
+            if not outer_pub or outer_pub == crypto.get_public_key(eph_sk).hex():
+                outer_del = events.build_delete(eph_sk, [outer_id], "")
+        affected = self.store.mark_deleted(event_id, me)
+        in_room = any(scope == "room" for scope, _ in affected)
+        self._remember(ev["id"], None)
+        self._remember(outer["id"], None)
+        self.store.insert_event(ev, scope="room" if in_room else "deletion", peer=rk.room_id if in_room else "",
+                                outer_id=outer["id"], outer_pubkey=outer["pubkey"])
+        self._notify()
+        acks = self._publish(outer)
+        self._record_acks(ev["id"], acks)
+        outer_acks: dict = {}
+        if outer_del is not None:
+            self._remember(outer_del["id"], None)
+            outer_acks = self._publish(outer_del)
+        return {"event": ev, "outer": outer, "outer_delete": outer_del, "relays": acks, "outer_relays": outer_acks}
+
+    # ------------------------------------------------------------------ private messages (NIP-17)
+    def publish_dm_relays(self, relays=None) -> dict:
+        """Publish the owner's kind-10050 inbox list (relays, else settings dm_relays, else the first room relays);
+        only while direct messages are open."""
+        self._check_open()
+        sk = self._require_sk()
+        if not self._dms_open():
+            raise ValueError("direct messages are closed")
+        with self._state_lock:
+            if relays is None:
+                relays = list(self._settings["dm_relays"]) or list(self._settings["relays"])[:constants.MAX_DM_RELAYS]
+        if not isinstance(relays, (list, tuple)):
+            raise ValueError("relays must be a list")
+        urls = list(dict.fromkeys(events.validate_relay_url(u) for u in relays))
+        ev = events.build_dm_relays(sk, urls)
+        self._remember(ev["id"], None)
+        self._on_dm_relays(ev)
+        return {"event": ev, "relays": self._publish(ev)}
+
+    def get_peer_dm_relays(self, peer_pubkey: str) -> list[str]:
+        """The cached kind-10050 inbox relays of a key ([] when none is known)."""
+        if not is_hex64(peer_pubkey):
+            raise ValueError("invalid pubkey")
+        got = self._load_dm_relays(peer_pubkey)
+        return list(got["relays"]) if got else []
+
+    def discover_dm_relays(self, peer_pubkey: str, timeout: float = 1.5) -> list[str]:
+        """Cached inbox relays, else ask the connected relays for the key's kind 10050 (at most timeout seconds;
+        a lookup that found nothing is not repeated for DISCOVERY_MISS_TTL seconds)."""
+        cached = self.get_peer_dm_relays(peer_pubkey)
+        if cached:
+            return cached
+        with self._state_lock:
+            pool = self._pool
+            missed = self._dm_relay_misses.get(peer_pubkey)
+        if pool is None or (missed is not None and time.monotonic() - missed < DISCOVERY_MISS_TTL):
+            return []
+        urls = [u for u, st in pool.status().items() if st.get("connected")]
+        if not urls:
+            return []
+        sub_id = DISCOVERY_PREFIX + secrets.token_hex(6)
+        filt = {"kinds": [constants.KIND_DM_RELAYS], "authors": [peer_pubkey], "limit": 1}
+        with self._sub_lock:
+            self._discovery[sub_id] = set(urls)
+            self._discovery_authors[sub_id] = peer_pubkey
+        try:
+            for u in urls:
+                if not pool.send(u, ["REQ", sub_id, filt]):
+                    self._discovery_answered(u, sub_id)
+            deadline = time.monotonic() + max(0.0, min(float(timeout), 10.0))
+            while not self._stop.is_set():
+                with self._cond:
+                    gen = self._gen
+                found = self.get_peer_dm_relays(peer_pubkey)
+                with self._sub_lock:
+                    pending = bool(self._discovery.get(sub_id))
+                if found or not pending:
+                    break
+                with self._cond:
+                    while self._gen == gen and not self._stop.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._cond.wait(remaining)
+                if time.monotonic() >= deadline:
+                    break
+        finally:
+            with self._sub_lock:
+                self._discovery.pop(sub_id, None)
+                self._discovery_authors.pop(sub_id, None)
+            for u in urls:
+                pool.send(u, ["CLOSE", sub_id])
+        found = self.get_peer_dm_relays(peer_pubkey)
+        if not found:
+            with self._state_lock:
+                self._dm_relay_misses[peer_pubkey] = time.monotonic()
+        return found
+
+    def _publish_to(self, ev: dict, urls: list[str]) -> dict:
+        """Publish to the given relays: through the pool when connected there, else one short-lived connection each.
+        -> {relay_url: {"status": "ok" | "rejected" | "pending", "message": str}}"""
+        with self._state_lock:
+            pool = self._pool
+        in_pool = set(pool.relays()) if pool is not None else set()
+        pooled = [u for u in urls if u in in_pool]
+        external = [u for u in urls if u not in in_pool]
+        out: dict = {}
+        if pooled:
+            out.update(pool.publish(ev, relay_urls=pooled, timeout=constants.PUBLISH_WAIT_SEC))
+        if external:
+            out.update(self._publish_external(ev, external))
+        for url, st in out.items():
+            if st["status"] != "pending":
+                try:
+                    self.store.record_ack(ev["id"], url, st["status"] == "ok", st["message"])
+                except RuntimeError:
+                    pass
+        return out
+
+    def _publish_external(self, ev: dict, urls: list[str]) -> dict:
+        results = {u: {"status": "pending", "message": ""} for u in urls}
+        threads = [threading.Thread(target=self._publish_once, args=(u, ev, results), name="chat-dm-publish",
+                                    daemon=True) for u in urls]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + EXTERNAL_OPEN_TIMEOUT + 2 * constants.PUBLISH_WAIT_SEC + EXTERNAL_CLOSE_TIMEOUT + 1
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        return {u: dict(st) for u, st in results.items()}
+
+    def _publish_once(self, url: str, ev: dict, results: dict) -> None:
+        """EVENT on a fresh connection to a validated relay URL; answers a NIP-42 challenge once if refused."""
+        orig_url = url
+        try:
+            url = events.validate_relay_url(url)
+            local = (urlsplit(url).hostname or "") in ("127.0.0.1", "localhost")
+            with connect(url, open_timeout=EXTERNAL_OPEN_TIMEOUT, close_timeout=EXTERNAL_CLOSE_TIMEOUT,
+                         max_size=EXTERNAL_MAX_FRAME, proxy=None if local else True, user_agent_header=None) as ws:
+                ws.send(json.dumps(["EVENT", ev], ensure_ascii=False, separators=(",", ":")))
+                deadline = time.monotonic() + constants.PUBLISH_WAIT_SEC
+                challenge, auth_id, retried = None, None, False
+                while not self._stop.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        results[orig_url] = {"status": "pending", "message": "no answer"}
+                        return
+                    try:
+                        msg = json.loads(ws.recv(timeout=min(remaining, 0.25)))
+                    except TimeoutError:
+                        continue
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(msg, list) or len(msg) < 2:
+                        continue
+                    if msg[0] == "AUTH" and isinstance(msg[1], str) and 0 < len(msg[1]) <= 512:
+                        challenge = msg[1]
+                    elif msg[0] == "OK" and len(msg) >= 3 and isinstance(msg[2], bool):
+                        message = msg[3] if len(msg) > 3 and isinstance(msg[3], str) else ""
+                        if auth_id is not None and msg[1] == auth_id:
+                            auth_id = None
+                            if msg[2]:
+                                ws.send(json.dumps(["EVENT", ev], ensure_ascii=False, separators=(",", ":")))
+                                deadline = time.monotonic() + constants.PUBLISH_WAIT_SEC
+                            else:
+                                results[orig_url] = {"status": "rejected", "message": message[:200]}
+                                return
+                        elif msg[1] == ev["id"]:
+                            if (not msg[2] and is_auth_required(message) and not retried
+                                    and challenge is not None):
+                                retried = True
+                                auth = self._sign_auth(url, challenge)
+                                if auth:
+                                    auth_id = auth["id"]
+                                    ws.send(json.dumps(["AUTH", auth], ensure_ascii=False, separators=(",", ":")))
+                                    deadline = time.monotonic() + constants.PUBLISH_WAIT_SEC
+                                    continue
+                            results[orig_url] = {"status": "ok" if msg[2] else "rejected", "message": message[:200]}
+                            return
+        except Exception as exc:
+            results[orig_url] = {"status": "pending", "message": type(exc).__name__}
+
+    def send_dm(self, peer_pubkey: str, content: str, *, reply_to: str | None = None, extra_tags=None,
+                mentions=None) -> dict:
+        """A private message (dm.py): the recipient's copy to their inbox relays, a self-copy to the owner's. The rumor
+        carries the owner's name."""
+        self._check_open()
+        if not is_hex64(peer_pubkey):
+            raise ValueError("invalid peer pubkey")
+        sk = self._require_sk()
+        with self._state_lock:
+            if self._pool is None:
+                raise ValueError("chat is not enabled")
+            if not self._settings["dms_open"]:
+                raise ValueError("direct messages are closed")
+            me = self._pubkey
+            own_inbox = list(self._settings["dm_relays"])
+            room_relays = list(self._settings["relays"])
+        if not any(h["connected"] for h in self.relay_health()):
+            raise ConnectionError("Disconnected from all relays")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("empty message")
+        if reply_to is not None and not is_hex64(reply_to):
+            raise ValueError("invalid reply id")
+        extra = [t for t in dm._clean_tags(extra_tags) if t[0] != "name"]
+        if mentions is not None:
+            tagged = [peer_pubkey] + [t[1] for t in extra if len(t) >= 2 and t[0] == "p"]
+            extra = extra + self._mention_tags(mentions, tagged)
+        extra_tags = (extra + self._name_tags()) or None
+        rumor, to_peer, to_self = dm.wrap_dm_pair(sk, peer_pubkey, content, reply_to=reply_to, extra_tags=extra_tags)
+        for w in (to_peer, to_self):
+            ok, why = events.validate_event(w)
+            if not ok:
+                raise ValueError(f"message not sendable: {why}")
+        peer_relays = self.discover_dm_relays(peer_pubkey) if peer_pubkey != me else (own_inbox or [])
+        self._remember(rumor["id"], None)
+        self._remember(to_peer["id"], None)
+        self._remember(to_self["id"], None)
+        seq = self.store.insert_event(rumor, scope="dm", peer=peer_pubkey, reply_to=reply_to)
+        self._notify()
+        targets = peer_relays or room_relays
+        acks = self._publish_to(to_peer, targets)
+        self_acks = self._publish_to(to_self, own_inbox or room_relays)
+        for url, st in acks.items():
+            if st["status"] != "pending":
+                try:
+                    self.store.record_ack(rumor["id"], url, st["status"] == "ok", st["message"])
+                except RuntimeError:
+                    pass
+        return {"id": rumor["id"], "event": rumor, "seq": seq, "relays": acks, "self_relays": self_acks,
+                "has_inbox": bool(peer_relays)}
+
+    # ------------------------------------------------------------------ threads and read marks
+    def _sql(self, sql: str, args=()) -> list:
+        st = self.store
+        with st._lock:
+            if not st._db_exists():
+                return []
+            return st._db().execute(sql, args).fetchall()
+
+    def _read_seq(self, key: str) -> int:
+        try:
+            return max(0, int(self.store.get_meta(key, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def list_dm_threads(self) -> list[dict]:
+        """[{peer, npub, name, last_ts, unread, has_inbox}], newest first."""
+        with self._state_lock:
+            me = self._pubkey
+        rows = self._sql(
+            "SELECT e.peer AS peer, MAX(e.created_at) AS last_ts, SUM(CASE WHEN e.kind=? AND e.pubkey != ? AND "
+            "e.deleted=0 AND e.seq > COALESCE(CAST(m.value AS INTEGER), 0) THEN 1 ELSE 0 END) AS unread "
+            "FROM events e LEFT JOIN meta m ON m.key = 'read_seq:dm:' || e.peer "
+            "WHERE e.scope='dm' AND e.peer != '' GROUP BY e.peer ORDER BY last_ts DESC, e.peer LIMIT ?",
+            (constants.KIND_DM, me, constants.RETENTION_DM_THREADS))
+        peers = [r["peer"] for r in rows if is_hex64(r["peer"])]
+        profiles = self.store.get_profiles(peers) if peers else {}
+        contacts = self.store.get_contacts(peers) if peers else {}
+        out = []
+        for r in rows:
+            peer = r["peer"]
+            if not is_hex64(peer):
+                continue
+            out.append({"peer": peer, "npub": crypto.nip19_encode("npub", peer),
+                        "name": (profiles.get(peer) or {}).get("name", ""), "last_ts": int(r["last_ts"] or 0),
+                        "unread": int(r["unread"] or 0), "has_inbox": bool(self.get_peer_dm_relays(peer)),
+                        "nickname": (contacts.get(peer) or {}).get("nickname", "")})
+        return out
+
+    def _room_unread(self, room_id: str) -> int:
+        """Messages of others in one room after its read mark; deleted and muted ones excluded."""
+        with self._state_lock:
+            me = self._pubkey
+        args = (room_id, constants.KIND_CHANNEL_MESSAGE, me, self._read_seq(room_read_key(room_id)))
+        where = "WHERE scope='room' AND peer=? AND kind=? AND pubkey != ? AND deleted=0 AND seq > ?"
+        if self._mutes():
+            rows = self._sql(f"SELECT id, pubkey, content, scope FROM events {where}", args)
+            return len(self._visible([dict(r) for r in rows]))
+        rows = self._sql(f"SELECT COUNT(*) FROM events {where}", args)
+        return int(rows[0][0]) if rows else 0
+
+    def _room_mentions(self, room_id: str) -> int:
+        """Unread messages of others in one room that tag the owner's key (["p", me, ...]); deleted and muted ones
+        excluded."""
+        with self._state_lock:
+            me = self._pubkey
+        if not is_hex64(me):
+            return 0
+        rows = self._sql(
+            "SELECT id, pubkey, content, scope, tags_json FROM events WHERE scope='room' AND peer=? AND kind=? "
+            "AND pubkey != ? AND deleted=0 AND seq > ? AND tags_json LIKE ?",
+            (room_id, constants.KIND_CHANNEL_MESSAGE, me, self._read_seq(room_read_key(room_id)), f'%"{me}"%'))
+        hits = []
+        for r in rows:
+            try:
+                tags = json.loads(r["tags_json"])
+            except ValueError:
+                continue
+            if isinstance(tags, list) and any(isinstance(t, list) and len(t) >= 2 and t[0] == "p" and t[1] == me
+                                              for t in tags):
+                hits.append({"id": r["id"], "pubkey": r["pubkey"], "content": r["content"], "scope": r["scope"]})
+        return len(self._visible(hits))
+
+    def _room_counts(self, entry: dict, has_key: bool = True) -> tuple[int, int]:
+        """(unread, mentions) of one room entry: every unread message while open or closed with "all"; only mentions
+        while closed with "mentions"; nothing while closed with "none" or locked."""
+        if not has_key:
+            return 0, 0
+        notify = entry.get("notify_closed", "none")
+        try:
+            if entry["open"] or notify == "all":
+                return self._room_unread(entry["id"]), self._room_mentions(entry["id"])
+            if notify == "mentions":
+                m = self._room_mentions(entry["id"])
+                return m, m
+        except RuntimeError:
+            pass
+        return 0, 0
+
+    def _dm_unread(self) -> int:
+        with self._state_lock:
+            me = self._pubkey
+        where = ("WHERE e.scope='dm' AND e.peer != '' AND e.kind=? AND e.pubkey != ? AND e.deleted=0 "
+                 "AND e.seq > COALESCE(CAST(m.value AS INTEGER), 0)")
+        join = "FROM events e LEFT JOIN meta m ON m.key = 'read_seq:dm:' || e.peer "
+        if self._mutes():
+            rows = self._sql("SELECT e.id AS id, e.pubkey AS pubkey, e.content AS content, e.scope AS scope " + join
+                             + where, (constants.KIND_DM, me))
+            return len(self._visible([dict(r) for r in rows]))
+        rows = self._sql("SELECT COUNT(*) " + join + where, (constants.KIND_DM, me))
+        return int(rows[0][0]) if rows else 0
+
+    def unread_counts(self) -> dict:
+        """{"room": n, "dm": n}: unread messages of others over every room (as _room_counts counts them) and over every
+        DM thread (while direct messages are open or closed with notifications); deleted and muted ones excluded."""
+        with self._state_lock:
+            entries = [dict(r) for r in self._settings["rooms"]]
+            keys = set(self._room_keys)
+        total = sum(self._room_counts(r, r["id"] in keys)[0] for r in entries)
+        return {"room": total, "dm": self._dm_unread() if self._dms_active() else 0}
+
+    def unread_mentions(self) -> int:
+        """Unread room messages of others that tag the owner's key, over every room that counts them."""
+        with self._state_lock:
+            entries = [dict(r) for r in self._settings["rooms"]]
+            keys = set(self._room_keys)
+        return sum(self._room_counts(r, r["id"] in keys)[1] for r in entries)
+
+    # ------------------------------------------------------------------ local contacts (never published)
+    def list_contacts(self) -> list[dict]:
+        """[{pubkey, npub, nickname, note, updated_at, profile_name}] sorted by nickname."""
+        rows = self.store.list_contacts()
+        profiles = self.store.get_profiles([r["pubkey"] for r in rows]) if rows else {}
+        return [{**r, "npub": crypto.nip19_encode("npub", r["pubkey"]),
+                 "profile_name": (profiles.get(r["pubkey"]) or {}).get("name", "")} for r in rows]
+
+    def set_contact(self, pubkey: str, nickname: str, note: str = "") -> dict:
+        """Save a local nickname and note; stays in chat.db and is never sent to a relay."""
+        self._check_open()
+        if not is_hex64(pubkey):
+            raise ValueError("pubkey must be 64 lowercase hex characters")
+        c = self.store.upsert_contact(pubkey, nickname, note)
+        prof = self.store.get_profiles([pubkey]).get(pubkey) or {}
+        return {**c, "npub": crypto.nip19_encode("npub", pubkey), "profile_name": prof.get("name", "")}
+
+    def remove_contact(self, pubkey: str) -> bool:
+        self._check_open()
+        if not is_hex64(pubkey):
+            raise ValueError("pubkey must be 64 lowercase hex characters")
+        return self.store.delete_contact(pubkey)
+
+    # ------------------------------------------------------------------ local search and export
+    @staticmethod
+    def _check_scope(scope: str, peer: str) -> None:
+        if scope not in ("all", "room", "dm"):
+            raise ValueError("scope must be all, room or dm")
+        if peer and not is_hex64(peer):
+            raise ValueError("peer must be 64 lowercase hex characters")
+
+    def _filter_active(self) -> bool:
+        return bool(self._mutes())
+
+    def search_events(self, query: str, *, scope: str = "all", peer: str = "", limit: int = 100) -> dict:
+        """Local history matching query (text, local nickname or profile name), newest first; muted rows never leak."""
+        if not isinstance(query, str) or not query.strip() or len(query.strip()) > MAX_QUERY_CHARS:
+            raise ValueError(f"query must be 1 to {MAX_QUERY_CHARS} characters")
+        q = query.strip()
+        self._check_scope(scope, peer)
+        limit = max(1, min(int(limit), 200))
+        fetch = min(500, limit * 3) if self._filter_active() else limit
+        rows = self.store.search_events(q, scope=scope, peer=peer, limit=fetch)
+        visible = self._visible(rows)[:limit]
+        keys = list(dict.fromkeys(r["pubkey"] for r in visible))
+        profiles = self.store.get_profiles(keys) if keys else {}
+        contacts = self.store.get_contacts(keys) if keys else {}
+        return {"query": q, "events": visible, "profiles": profiles, "contacts": contacts}
+
+    def export_history(self, *, scope: str = "all", peer: str = "", limit: int = 10000) -> list[dict]:
+        """Local history, oldest first, as plain rows (no keys, no raw storage fields); deleted and muted rows left out."""
+        self._check_scope(scope, peer)
+        rows = self._visible(self.store.export_events(scope=scope, peer=peer, limit=limit))
+        keys = list(dict.fromkeys(r["pubkey"] for r in rows))
+        profiles = self.store.get_profiles(keys) if keys else {}
+        contacts = self.store.get_contacts(keys) if keys else {}
+        out = []
+        for r in rows:
+            ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0, int(r["created_at"] or 0))))
+            tags = r.get("tags") if isinstance(r.get("tags"), list) else []
+            labels = [c.get("text") or " / ".join(x for x in (c.get("dashboard_name"), c.get("title"), c.get("ticker")) if x)
+                      for c in cards.resolve_event_cards(tags)]
+            out.append({"timestamp": ts, "scope": r["scope"], "peer": r["peer"] or "", "id": r["id"],
+                        "pubkey": r["pubkey"], "author_nickname": (contacts.get(r["pubkey"]) or {}).get("nickname", ""),
+                        "author_name": (profiles.get(r["pubkey"]) or {}).get("name", ""),
+                        "reply_to": r["reply_to"] or "", "content": r["content"] or "",
+                        "cards": [str(x) for x in labels if x]})
+        return out
+
+    def mark_read(self, scope: str, peer: str = "", seq: int | None = None) -> dict:
+        """Move the read mark of a room (peer = room id, default the global room) or of one DM thread forward (to seq,
+        default the newest row)."""
+        self._check_open()
+        if scope == "room":
+            rid = peer or constants.GLOBAL_CHANNEL_ID
+            if not is_hex64(rid):
+                raise ValueError("room_id must be 64 lowercase hex characters")
+            if self._room_entry(rid) is None:
+                raise ValueError("unknown room")
+            peer = rid
+            key, where, args = room_read_key(rid), "scope='room' AND peer=?", (rid,)
+        elif scope == "dm":
+            if not is_hex64(peer):
+                raise ValueError("peer must be 64 lowercase hex characters")
+            key, where, args = f"read_seq:dm:{peer}", "scope='dm' AND peer=?", (peer,)
+        else:
+            raise ValueError("scope must be room or dm")
+        if seq is None:
+            rows = self._sql(f"SELECT MAX(seq) FROM events WHERE {where}", args)
+            seq = int(rows[0][0] or 0) if rows else 0
+        elif not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise ValueError("seq must be a non-negative integer")
+        new = max(self._read_seq(key), seq)
+        self.store.set_meta(key, new)
+        self._notify()
+        return {"scope": scope, "peer": peer, "seq": new}
+
+    # ------------------------------------------------------------------ the chat list
+    def _save_settings(self, new: dict) -> dict:
+        """Save settings (caller holds _state_lock) and rebuild room keys. -> the saved copy."""
+        self._settings = self.store.save_settings(new)
+        self._rebuild_room_keys()
+        return json.loads(json.dumps(self._settings))
+
+    def room_entries(self) -> list[dict]:
+        """The saved chat list entries [{id, kind, name, open, notify_closed}] (copies; never a secret)."""
+        with self._state_lock:
+            return [dict(r) for r in self._settings["rooms"]]
+
+    def _public_room(self, room_id: str) -> dict:
+        return next((r for r in self.list_rooms() if r["id"] == room_id), {})
+
+    def _add_room(self, entry: dict) -> dict:
+        """Add (or reopen) a room entry. -> its public view."""
+        with self._state_lock:
+            rooms = [dict(r) for r in self._settings["rooms"]]
+            have = next((r for r in rooms if r["id"] == entry["id"]), None)
+            if have is not None:
+                have["open"] = True
+            else:
+                if len(rooms) >= constants.MAX_ROOMS:
+                    raise ValueError(f"at most {constants.MAX_ROOMS} rooms; leave one first")
+                rooms.append(entry)
+            self._save_settings({**self._settings, "rooms": rooms})
+        self._resubscribe()
+        return self._public_room(entry["id"])
+
+    def join_named_room(self, name: str) -> dict:
+        """Enter (or reopen) the room of a name: any Libre Terminal user who knows the name can enter it. The name
+        "global" is the global room."""
+        self._check_open()
+        slug = room.normalize_slug(name)
+        rk = room.derive_room(constants.ROOM_SEED, slug)
+        if rk.kind == "global":
+            return self.set_room_open(rk.room_id, True)
+        return self._add_room({"id": rk.room_id, "kind": "named", "name": rk.slug, "open": True,
+                               "notify_closed": "none"})
+
+    def _keep_secret(self, rk: room.RoomKey, secret: bytes) -> None:
+        """Seal a private room secret with the others (DPAPI, else under the unlocked identity). Holds the write lock,
+        so an identity change that re-seals the secrets cannot drop this one."""
+        with self._write_lock, self._state_lock:
+            sk = self._sk
+            if self._secrets_state == "unreadable":
+                raise RoomSecretsUnreadable()
+            if self._secrets_state == "locked" or (not self.store.seal_with_dpapi and sk is None):
+                raise ValueError("unlock the identity to keep private rooms")
+            if len(self._room_secrets) >= constants.MAX_ROOMS and rk.room_id not in self._room_secrets:
+                raise ValueError(f"at most {constants.MAX_ROOMS} rooms; leave one first")
+            secrets_now = {**self._room_secrets, rk.room_id: bytes(secret)}
+            self._emit_room_secret(secret, rk.name)
+            self.store.save_room_secrets(secrets_now, sk)
+            self._room_secrets = secrets_now
+
+    def create_private_room(self, name: str = "") -> dict:
+        """A new private room (32 random bytes); share it with invite_code(). -> its public view (never the secret)."""
+        self._check_open()
+        clean = room.clean_room_name(name) or PRIVATE_ROOM_DEFAULT_NAME
+        with self._state_lock:
+            if self._secrets_state == "unreadable":
+                raise RoomSecretsUnreadable()
+            if len(self._settings["rooms"]) >= constants.MAX_ROOMS:
+                raise ValueError(f"at most {constants.MAX_ROOMS} rooms; leave one first")
+        secret = room.new_room_secret()
+        rk = room.derive_private_room(secret, clean)
+        self._keep_secret(rk, secret)
+        return self._add_room({"id": rk.room_id, "kind": "private", "name": clean, "open": True,
+                               "notify_closed": "none"})
+
+    def join_invite(self, code: str) -> dict:
+        """Enter (or reopen) a private room from its invite code. -> its public view (never the secret)."""
+        self._check_open()
+        secret, name = room.decode_invite(code)
+        with self._state_lock:
+            if self._secrets_state == "unreadable":
+                raise RoomSecretsUnreadable()
+        clean = name or PRIVATE_ROOM_DEFAULT_NAME
+        rk = room.derive_private_room(secret, clean)
+        entry = self._room_entry(rk.room_id)
+        if entry is None:
+            with self._state_lock:
+                if len(self._settings["rooms"]) >= constants.MAX_ROOMS:
+                    raise ValueError(f"at most {constants.MAX_ROOMS} rooms; leave one first")
+        self._keep_secret(rk, secret)
+        return self._add_room({"id": rk.room_id, "kind": "private", "name": entry["name"] if entry else clean,
+                               "open": True, "notify_closed": "none"})
+
+    def invite_code(self, room_id: str) -> str:
+        """The invite code of a private room (the only way its secret ever leaves the store)."""
+        self._check_open()
+        entry = self._room_entry(room_id) if is_hex64(room_id) else None
+        if entry is None:
+            raise ValueError("unknown room")
+        if entry["kind"] != "private":
+            raise ValueError("only a private room has an invite code")
+        with self._state_lock:
+            secret = self._room_secrets.get(room_id)
+        if secret is None:
+            raise ValueError("room is locked: unlock the identity")
+        return room.encode_invite(secret, entry["name"])
+
+    def _update_room(self, room_id: str, **changes) -> dict:
+        if not is_hex64(room_id):
+            raise ValueError("room_id must be 64 lowercase hex characters")
+        with self._write_lock, self._state_lock:
+            rooms = [dict(r) for r in self._settings["rooms"]]
+            entry = next((r for r in rooms if r["id"] == room_id), None)
+            if entry is None:
+                raise ValueError("unknown room")
+            before = dict(entry)
+            entry.update(changes)
+            self._save_settings({**self._settings, "rooms": rooms})
+            after = next(r for r in self._settings["rooms"] if r["id"] == room_id)
+        if self._active(before) != self._active(after):
+            self._resubscribe()
+        else:
+            self._notify()
+        return self._public_room(room_id)
+
+    def set_room_open(self, room_id: str, is_open: bool) -> dict:
+        """Open or close a room. A closed room without notifications has no relay subscription."""
+        self._check_open()
+        if not isinstance(is_open, bool):
+            raise ValueError("open must be true or false")
+        return self._update_room(room_id, open=is_open)
+
+    def set_room_notify(self, room_id: str, notify_closed: str) -> dict:
+        """What a closed room still receives: "none" (unsubscribed), "mentions" or "all" (kept subscribed)."""
+        self._check_open()
+        if notify_closed not in ("none", "mentions", "all"):
+            raise ValueError("notify_closed must be none, mentions or all")
+        return self._update_room(room_id, notify_closed=notify_closed)
+
+    def leave_room(self, room_id: str, *, delete_history: bool = False) -> dict:
+        """Remove an added room from the list (its subscription stops; a private room's secret is forgotten). Its
+        local history stays unless delete_history. The global room cannot be left, only closed."""
+        self._check_open()
+        if not is_hex64(room_id):
+            raise ValueError("room_id must be 64 lowercase hex characters")
+        if room_id == constants.GLOBAL_CHANNEL_ID:
+            raise ValueError("the global room cannot be left; close it instead")
+        deleted = 0
+        with self._write_lock:                  # no row or cursor of the room is written while it is being left
+            with self._state_lock:
+                entry = self._room_entry(room_id)
+                if entry is None:
+                    raise ValueError("unknown room")
+                if entry["kind"] == "private" and room_id not in self._room_secrets and self._secrets_state == "locked":
+                    raise ValueError("unlock the identity to change private rooms")
+                if room_id in self._room_secrets:
+                    rest = {k: v for k, v in self._room_secrets.items() if k != room_id}
+                    if not self.store.seal_with_dpapi and rest and self._sk is None:
+                        raise ValueError("unlock the identity to change private rooms")
+                    self.store.save_room_secrets(rest, self._sk)
+                    self._room_secrets = rest
+                rooms = [dict(r) for r in self._settings["rooms"] if r["id"] != room_id]
+                self._save_settings({**self._settings, "rooms": rooms})
+            if delete_history:
+                deleted = self.store.delete_room_history(room_id, room_sub_id(room_id), room_read_key(room_id))
+                with self._dedupe_lock:         # rejoining reads the deleted history from the relays again
+                    self._dedupe.clear()
+        self._resubscribe()
+        return {"id": room_id, "left": True, "deleted": deleted}
+
+    # ------------------------------------------------------------------ settings
+    def update_settings(self, **changes) -> dict:
+        """Change relays, dm_relays, pow_min, dms_open or dms_notify_closed. ValueError on bad input."""
+        self._check_open()
+        unknown = set(changes) - set(_SETTING_KEYS)
+        if unknown:
+            raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
+        clean = {}
+        for key, cap in (("relays", constants.MAX_RELAYS), ("dm_relays", constants.MAX_DM_RELAYS)):
+            if key in changes:
+                value = changes[key]
+                if not isinstance(value, (list, tuple)):
+                    raise ValueError(f"{key} must be a list")
+                urls = list(dict.fromkeys(events.validate_relay_url(u) for u in value))
+                if len(urls) > cap:
+                    raise ValueError(f"at most {cap} {key.replace('_', ' ')}")
+                clean[key] = urls
+        if "pow_min" in changes:
+            p = changes["pow_min"]
+            if not isinstance(p, int) or isinstance(p, bool) or not 0 <= p <= 32:
+                raise ValueError("pow_min must be an integer 0..32")
+            clean["pow_min"] = p
+        if "dms_open" in changes:
+            if not isinstance(changes["dms_open"], bool):
+                raise ValueError("dms_open must be true or false")
+            clean["dms_open"] = changes["dms_open"]
+        if "dms_notify_closed" in changes:
+            if changes["dms_notify_closed"] not in ("none", "mentions", "all"):
+                raise ValueError("dms_notify_closed must be none, mentions or all")
+            clean["dms_notify_closed"] = changes["dms_notify_closed"]
+        with self._write_lock, self._state_lock:
+            old_relays = self._pool_relays()
+            old_dms = self._dms_active()
+            old = dict(self._settings)
+            settings = self._save_settings({**old, **clean})
+        relays_changed = (settings["relays"] != old["relays"] or settings["dm_relays"] != old["dm_relays"]
+                          or self._pool_relays() != old_relays)
+        if relays_changed or self._dms_active() != old_dms:
+            self._resubscribe()
+        else:
+            self._notify()
+        return settings

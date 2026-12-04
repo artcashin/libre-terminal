@@ -1,0 +1,880 @@
+"""On-disk state of the opt-in Libre Chat (Nostr), in local/chat/ (created on first write):
+
+  identity.dpapi      secret key sealed with Windows DPAPI (current user), Windows only
+  identity.ncryptsec  secret key encrypted with a passphrase (NIP-49), elsewhere or on request; mode 0600 on POSIX
+  settings.json       relays, DM relays, proof-of-work minimum, the chat list (rooms with their open / closed state)
+                      and whether direct messages are open; never whether the chat is on (it starts off every launch)
+  rooms.dpapi         private room secrets sealed with Windows DPAPI (current user), Windows only
+  rooms.sealed        the same, NIP-44 encrypted with a key derived from the identity secret, elsewhere (opens only
+                      while the identity is unlocked)
+  chat.db             SQLite (WAL): received events, profiles, mutes, relay cursors, publish acknowledgements and
+                      local contacts (nicknames and notes, never published)
+
+Neither the secret key nor a room secret is ever written in plain text. Every file is written atomically (temp file +
+replace). Settings written by earlier versions (enabled, use_moderator, moderator_pubkey, channel_id) migrate on load:
+the chat list starts with the global room open and direct messages open.
+"""
+
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+
+import local_paths
+
+from . import constants, crypto, room
+from .events import is_hex64, validate_relay_url
+
+IDENTITY_DPAPI = "identity.dpapi"
+IDENTITY_NIP49 = "identity.ncryptsec"
+SETTINGS_FILE = "settings.json"
+DB_FILE = "chat.db"
+ROOMS_DPAPI = "rooms.dpapi"
+ROOMS_SEALED = "rooms.sealed"
+PRIVATE_ROOM_DEFAULT_NAME = "Private room"
+NOTIFY_CLOSED = ("none", "mentions", "all")   # what a closed chat still receives: nothing, or kept subscribed
+
+
+def _notify_value(value) -> str:
+    return value if value in NOTIFY_CLOSED else "none"
+
+
+def global_room_entry(is_open: bool = True, notify_closed: str = "none") -> dict:
+    return {"id": constants.GLOBAL_CHANNEL_ID, "kind": "global", "name": constants.GLOBAL_ROOM_NAME,
+            "open": bool(is_open), "notify_closed": _notify_value(notify_closed)}
+
+
+DEFAULT_SETTINGS = {
+    "relays": list(constants.DEFAULT_RELAYS),
+    "dm_relays": [],
+    "pow_min": 0,
+    "rooms": [global_room_entry()],
+    "dms_open": True,
+    "dms_notify_closed": "none",
+}
+MAX_POW = 32
+MAX_NICKNAME = 64
+MAX_NOTE = 256
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+_DPAPI_ENTROPY = b"libre-terminal/chat-identity/v1"
+_DPAPI_ROOMS_ENTROPY = b"libre-terminal/chat-rooms/v1"
+_ROOMS_SEAL_SALT = b"libre-terminal/room-secrets/v1"
+CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    kind INTEGER NOT NULL,
+    pubkey TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    peer TEXT NOT NULL DEFAULT '',
+    reply_to TEXT,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    raw_json TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    outer_id TEXT NOT NULL DEFAULT '',
+    outer_pubkey TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS events_scope_seq ON events (scope, seq);
+CREATE INDEX IF NOT EXISTS events_scope_peer_created ON events (scope, peer, created_at);
+CREATE INDEX IF NOT EXISTS events_pubkey_created ON events (pubkey, created_at);
+CREATE TABLE IF NOT EXISTS profiles (
+    pubkey TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    about TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mutes (
+    source TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source, target_type, target)
+);
+CREATE TABLE IF NOT EXISTS relay_cursors (
+    relay_url TEXT NOT NULL,
+    sub_name TEXT NOT NULL,
+    last_ts INTEGER NOT NULL,
+    PRIMARY KEY (relay_url, sub_name)
+);
+CREATE TABLE IF NOT EXISTS relay_acks (
+    event_id TEXT NOT NULL,
+    relay_url TEXT NOT NULL,
+    ok INTEGER,
+    message TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (event_id, relay_url)
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS contacts (
+    pubkey TEXT PRIMARY KEY,
+    nickname TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
+"""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Windows DPAPI
+# ---------------------------------------------------------------------------------------------------------------
+def _dpapi(data: bytes, protect: bool, entropy: bytes = _DPAPI_ENTROPY) -> bytes:
+    if sys.platform != "win32":
+        raise OSError("DPAPI is only available on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    fn.argtypes = [ctypes.POINTER(_Blob), ctypes.c_void_p if not protect else wintypes.LPCWSTR,
+                   ctypes.POINTER(_Blob), ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_Blob)]
+    fn.restype = wintypes.BOOL
+
+    in_buf = ctypes.create_string_buffer(data, len(data))
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+    blob_in = _Blob(len(data), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
+    blob_ent = _Blob(len(entropy), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = _Blob()
+    try:
+        ok = fn(ctypes.byref(blob_in), "chat identity" if protect else None, ctypes.byref(blob_ent), None, None,
+                CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out))
+        if not ok:
+            raise ValueError("DPAPI could not " + ("seal" if protect else "open") + " the data")
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            ctypes.memset(blob_out.pbData, 0, blob_out.cbData)
+            kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+    finally:
+        ctypes.memset(in_buf, 0, len(data))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# settings sanitizing
+# ---------------------------------------------------------------------------------------------------------------
+def _clean_relays(value, cap: int) -> list[str]:
+    out: list[str] = []
+    for r in value if isinstance(value, list) else []:
+        try:
+            u = validate_relay_url(r)
+        except ValueError:
+            continue
+        if u not in out:
+            out.append(u)
+    return out[:cap]
+
+
+def _clean_rooms(value) -> list[dict]:
+    """The chat list: the global room first (always there, open or closed), then named and private rooms (at most
+    MAX_ROOMS in all), each {id, kind, name, open, notify_closed}. A named room's id is recomputed from its slug; a private room keeps its id (its secret is sealed
+    apart, in rooms.dpapi / rooms.sealed)."""
+    glob, out, seen = None, [], {constants.GLOBAL_CHANNEL_ID}
+    for r in value if isinstance(value, list) else []:
+        if not isinstance(r, dict):
+            continue
+        is_open = r["open"] if isinstance(r.get("open"), bool) else True
+        notify = _notify_value(r.get("notify_closed"))
+        kind = r.get("kind")
+        if kind == "global":
+            if glob is None:
+                glob = global_room_entry(is_open, notify)
+            continue
+        if kind == "named":
+            try:
+                rk = room.derive_room(constants.ROOM_SEED, room.normalize_slug(r.get("name")))
+            except ValueError:
+                continue
+            if rk.kind != "named":                    # the name "global" is the global room
+                continue
+            entry = {"id": rk.room_id, "kind": "named", "name": rk.slug, "open": is_open, "notify_closed": notify}
+        elif kind == "private" and is_hex64(r.get("id")):
+            try:
+                name = room.clean_room_name(r.get("name"))
+            except ValueError:
+                name = ""
+            entry = {"id": r["id"], "kind": "private", "name": name or PRIVATE_ROOM_DEFAULT_NAME, "open": is_open,
+                     "notify_closed": notify}
+        else:
+            continue
+        if entry["id"] in seen:
+            continue
+        seen.add(entry["id"])
+        out.append(entry)
+    return [glob or global_room_entry()] + out[:constants.MAX_ROOMS - 1]
+
+
+_LEGACY_SETTING_KEYS = frozenset({"enabled", "use_moderator", "moderator_pubkey", "channel_id"})
+
+
+def sanitize_settings(raw) -> dict:
+    """Known keys only; anything else (enabled, use_moderator, moderator_pubkey, channel_id of earlier versions) is
+    dropped, so the chat is never on at launch."""
+    s = dict(DEFAULT_SETTINGS)
+    s["relays"] = list(DEFAULT_SETTINGS["relays"])
+    s["rooms"] = [global_room_entry()]
+    if not isinstance(raw, dict):
+        return s
+    if "rooms" in raw:
+        s["rooms"] = _clean_rooms(raw.get("rooms"))
+    if isinstance(raw.get("dms_open"), bool):
+        s["dms_open"] = raw["dms_open"]
+    s["dms_notify_closed"] = _notify_value(raw.get("dms_notify_closed"))
+    if "relays" in raw:
+        s["relays"] = _clean_relays(raw.get("relays"), constants.MAX_RELAYS)
+        if tuple(s["relays"]) == constants.LEGACY_DEFAULT_RELAYS:
+            s["relays"] = list(constants.DEFAULT_RELAYS)
+    if "dm_relays" in raw:
+        s["dm_relays"] = _clean_relays(raw.get("dm_relays"), constants.MAX_DM_RELAYS)
+    pow_min = raw.get("pow_min")
+    if isinstance(pow_min, int) and not isinstance(pow_min, bool) and 0 <= pow_min <= MAX_POW:
+        s["pow_min"] = pow_min
+    return s
+
+
+class ChatStore:
+    """Thread-safe store. Nothing is created on disk until the first write."""
+
+    def __init__(self, chat_dir: Path | None = None, *, retention: dict | None = None):
+        self.dir = Path(chat_dir) if chat_dir is not None else local_paths.CHAT_DIR
+        self.retention = dict(constants.RETENTION_DEFAULTS)
+        if retention:
+            unknown = set(retention) - set(self.retention)
+            if unknown:
+                raise ValueError(f"unknown retention keys: {sorted(unknown)}")
+            self.retention.update(retention)
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._closed = False
+        self._inserts = 0
+        self.seal_with_dpapi = sys.platform == "win32"    # private room secrets: DPAPI, else NIP-44 under the identity
+
+    # ------------------------------------------------------------------ files
+    def _ensure_dir(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def _atomic_write(self, name: str, data: bytes, private: bool = False) -> None:
+        self._ensure_dir()
+        path = self.dir / name
+        tmp = self.dir / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        fd = os.open(tmp, flags, 0o600 if private else 0o644)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            local_paths.replace_file(tmp, path)
+            if private and os.name != "nt":
+                os.chmod(path, 0o600)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+
+    # ------------------------------------------------------------------ identity
+    def identity_format(self) -> str | None:
+        if sys.platform == "win32" and (self.dir / IDENTITY_DPAPI).exists():
+            return "dpapi"
+        if (self.dir / IDENTITY_NIP49).exists():
+            return "ncryptsec"
+        return None
+
+    def save_identity_dpapi(self, sk: bytes) -> None:
+        crypto.get_public_key(sk)  # validates the key
+        self._atomic_write(IDENTITY_DPAPI, _dpapi(bytes(sk), True), private=True)
+
+    def load_identity_dpapi(self) -> bytes | None:
+        path = self.dir / IDENTITY_DPAPI
+        if not path.exists():
+            return None
+        sk = _dpapi(path.read_bytes(), False)
+        if len(sk) != 32:
+            raise ValueError("stored identity is corrupted")
+        return sk
+
+    def save_identity_nip49(self, sk: bytes, passphrase: str, *, log_n: int = 16) -> None:
+        if not isinstance(passphrase, str) or not passphrase:
+            raise ValueError("a passphrase is required")
+        enc = crypto.nip49_encrypt(bytes(sk), passphrase, log_n=log_n)
+        self._atomic_write(IDENTITY_NIP49, enc.encode("ascii"), private=True)
+
+    def load_identity_nip49(self, passphrase: str) -> bytes | None:
+        path = self.dir / IDENTITY_NIP49
+        if not path.exists():
+            return None
+        if not isinstance(passphrase, str) or not passphrase:
+            raise ValueError("a passphrase is required")
+        try:
+            sk, _ = crypto.nip49_decrypt(path.read_text(encoding="ascii").strip(), passphrase)
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError("wrong passphrase or corrupted identity") from None
+        return sk
+
+    def save_identity(self, sk: bytes, passphrase: str | None = None) -> str:
+        """DPAPI on Windows, NIP-49 (passphrase required) elsewhere. Removes the other format. -> format."""
+        if sys.platform == "win32":
+            self.save_identity_dpapi(sk)
+            fmt, other = "dpapi", IDENTITY_NIP49
+        else:
+            self.save_identity_nip49(sk, passphrase or "")
+            fmt, other = "ncryptsec", IDENTITY_DPAPI
+        try:
+            (self.dir / other).unlink()
+        except FileNotFoundError:
+            pass
+        return fmt
+
+    def load_identity(self, passphrase: str | None = None) -> bytes | None:
+        """The stored secret key, None when there is none; ValueError when locked or the passphrase is wrong."""
+        fmt = self.identity_format()
+        if fmt == "dpapi":
+            return self.load_identity_dpapi()
+        if fmt == "ncryptsec":
+            if not passphrase:
+                raise ValueError("the identity is locked: a passphrase is required")
+            return self.load_identity_nip49(passphrase)
+        return None
+
+    def delete_identity(self) -> None:
+        for name in (IDENTITY_DPAPI, IDENTITY_NIP49):
+            try:
+                (self.dir / name).unlink()
+            except FileNotFoundError:
+                pass
+
+    # ------------------------------------------------------------------ private room secrets
+    @staticmethod
+    def _rooms_seal_key(sk: bytes) -> bytes:
+        crypto.get_public_key(sk)                     # validates the key (ValueError without key material)
+        return crypto.hkdf_expand(crypto.hkdf_extract(_ROOMS_SEAL_SALT, bytes(sk)), b"seal", 32)
+
+    def has_room_secrets(self) -> bool:
+        return (self.dir / ROOMS_DPAPI).exists() or (self.dir / ROOMS_SEALED).exists()
+
+    def room_secrets_sealed_by_identity(self) -> bool:
+        """True when the secrets are sealed under the identity key (they must follow a change of identity)."""
+        return (self.dir / ROOMS_SEALED).exists() and not (self.seal_with_dpapi and (self.dir / ROOMS_DPAPI).exists())
+
+    def room_secrets_locked(self, sk: bytes | None) -> bool:
+        """True when load_room_secrets(sk) cannot open the secrets only because no identity is unlocked."""
+        return sk is None and self.room_secrets_sealed_by_identity()
+
+    def save_room_secrets(self, room_secrets: dict, sk: bytes | None = None) -> None:
+        """{room_id: 32-byte secret} sealed (DPAPI, else NIP-44 under the identity key: sk required). An empty map
+        removes the file."""
+        if not room_secrets:
+            for name in (ROOMS_DPAPI, ROOMS_SEALED):
+                try:
+                    (self.dir / name).unlink()
+                except FileNotFoundError:
+                    pass
+            return
+        data = json.dumps({rid: bytes(sec).hex() for rid, sec in room_secrets.items()}, separators=(",", ":"))
+        if self.seal_with_dpapi:
+            self._atomic_write(ROOMS_DPAPI, _dpapi(data.encode("ascii"), True, _DPAPI_ROOMS_ENTROPY), private=True)
+            other = ROOMS_SEALED
+        else:
+            if sk is None:
+                raise ValueError("unlock the identity to keep private rooms")
+            sealed = crypto.nip44_encrypt(data, self._rooms_seal_key(sk))
+            self._atomic_write(ROOMS_SEALED, sealed.encode("ascii"), private=True)
+            other = ROOMS_DPAPI
+        try:
+            (self.dir / other).unlink()
+        except FileNotFoundError:
+            pass
+
+    def load_room_secrets(self, sk: bytes | None = None) -> dict | None:
+        """{room_id: secret}; {} when there is none; None when sealed under a locked (or another) identity."""
+        try:
+            if self.seal_with_dpapi and (self.dir / ROOMS_DPAPI).exists():
+                text = _dpapi((self.dir / ROOMS_DPAPI).read_bytes(), False, _DPAPI_ROOMS_ENTROPY).decode("ascii")
+            elif (self.dir / ROOMS_SEALED).exists():
+                if sk is None:
+                    return None
+                text = crypto.nip44_decrypt((self.dir / ROOMS_SEALED).read_text(encoding="ascii").strip(),
+                                            self._rooms_seal_key(sk))
+            else:
+                return {}
+            raw = json.loads(text)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        out = {}
+        for rid, sec in (raw.items() if isinstance(raw, dict) else ()):
+            if is_hex64(rid) and isinstance(sec, str) and len(sec) == 64:
+                try:
+                    out[rid] = bytes.fromhex(sec)
+                except ValueError:
+                    continue
+        return out
+
+    # ------------------------------------------------------------------ settings
+    def load_settings(self) -> dict:
+        """The saved settings; a file written by an earlier version (enabled, moderator, channel_id) is rewritten
+        without those keys."""
+        try:
+            raw = json.loads((self.dir / SETTINGS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        clean = sanitize_settings(raw)
+        if isinstance(raw, dict) and set(raw) & _LEGACY_SETTING_KEYS:
+            try:
+                return self.save_settings(clean)
+            except OSError:
+                pass
+        return clean
+
+    def save_settings(self, settings: dict) -> dict:
+        clean = sanitize_settings(settings)
+        self._atomic_write(SETTINGS_FILE, (json.dumps(clean, indent=2) + "\n").encode("utf-8"))
+        return clean
+
+    # ------------------------------------------------------------------ database
+    def _db(self) -> sqlite3.Connection:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("chat store is closed")
+            if self._conn is None:
+                self._ensure_dir()
+                conn = sqlite3.connect(str(self.dir / DB_FILE), check_same_thread=False, timeout=10)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript(_SCHEMA)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+                for col in ("outer_id", "outer_pubkey"):      # databases written before room wraps
+                    if col not in cols:
+                        conn.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                conn.commit()
+                self._conn = conn
+                self._enforce_retention_locked(dict(self.retention))
+            return self._conn
+
+    def _db_exists(self) -> bool:
+        return self._conn is not None or (self.dir / DB_FILE).exists()
+
+    def insert_event(self, ev: dict, *, scope: str, peer: str = "", reply_to: str | None = None,
+                     received_at: int | None = None, raw_json: str | None = None, outer_id: str = "",
+                     outer_pubkey: str = "") -> int | None:
+        """Store a (validated) event. -> its seq, or None when the id is already stored. outer_id / outer_pubkey: the
+        room wrap that carried it (kept so the author can delete the wrap too)."""
+        raw = raw_json if raw_json is not None else json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+        row = (ev["id"], ev["kind"], ev["pubkey"], ev["created_at"], int(received_at or time.time()), scope,
+               peer or "", reply_to, ev["content"], json.dumps(ev["tags"], ensure_ascii=False, separators=(",", ":")),
+               raw, outer_id or "", outer_pubkey or "")
+        with self._lock:
+            db = self._db()
+            with db:
+                cur = db.execute(
+                    "INSERT OR IGNORE INTO events (id, kind, pubkey, created_at, received_at, scope, peer, reply_to,"
+                    " content, tags_json, raw_json, outer_id, outer_pubkey) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                if cur.rowcount != 1:
+                    return None
+                seq = cur.lastrowid
+                if ev["kind"] != constants.KIND_DELETE:
+                    hit = db.execute("SELECT 1 FROM events WHERE kind=? AND pubkey=? AND tags_json LIKE ? LIMIT 1",
+                                     (constants.KIND_DELETE, ev["pubkey"], f'%["e","{ev["id"]}"%')).fetchone()
+                    if hit:
+                        db.execute("UPDATE events SET deleted=1 WHERE seq=?", (seq,))
+            self._inserts += 1
+            every = int(self.retention.get("every") or 0)
+            if every > 0 and self._inserts % every == 0:
+                self._enforce_retention_locked(dict(self.retention))
+            return seq
+
+    def mark_deleted(self, event_id: str, author_pubkey: str) -> list[tuple[str, str]]:
+        """Mark an event deleted when author_pubkey wrote it. -> [(scope, peer)] of the rows changed."""
+        with self._lock:
+            db = self._db()
+            rows = db.execute("SELECT scope, peer FROM events WHERE id=? AND pubkey=? AND deleted=0",
+                              (event_id, author_pubkey)).fetchall()
+            if rows:
+                with db:
+                    db.execute("UPDATE events SET deleted=1 WHERE id=? AND pubkey=?", (event_id, author_pubkey))
+            return [(r["scope"], r["peer"]) for r in rows]
+
+    def get_outer_ref(self, event_id: str) -> tuple[str, str]:
+        """(outer_id, outer_pubkey) of the room wrap that carried a stored event; ("", "") when unknown."""
+        with self._lock:
+            if not self._db_exists():
+                return "", ""
+            r = self._db().execute("SELECT outer_id, outer_pubkey FROM events WHERE id=?", (event_id,)).fetchone()
+            return (r["outer_id"] or "", r["outer_pubkey"] or "") if r else ("", "")
+
+    def get_event(self, event_id: str) -> dict | None:
+        with self._lock:
+            if not self._db_exists():
+                return None
+            r = self._db().execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+            return self._row(r) if r else None
+
+    @staticmethod
+    def _row(r) -> dict:
+        deleted = bool(r["deleted"])
+        return {"seq": r["seq"], "id": r["id"], "kind": r["kind"], "pubkey": r["pubkey"],
+                "created_at": r["created_at"], "received_at": r["received_at"], "scope": r["scope"],
+                "peer": r["peer"], "reply_to": r["reply_to"], "content": "" if deleted else r["content"],
+                "tags": [] if deleted else json.loads(r["tags_json"]), "deleted": deleted}
+
+    def query_events(self, cursor: int = 0, scope: str = "all", peer: str = "", limit: int = 200) -> list[dict]:
+        """Rows with seq > cursor, oldest first. scope "all" = every scope."""
+        limit = max(1, min(int(limit), 5000))
+        sql, args = "SELECT * FROM events WHERE seq > ?", [int(cursor)]
+        if scope and scope != "all":
+            sql += " AND scope = ?"
+            args.append(scope)
+        else:
+            sql += " AND scope IN ('room', 'dm')"
+        if peer:
+            sql += " AND peer = ?"
+            args.append(peer)
+        sql += " ORDER BY seq LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            if not self._db_exists():
+                return []
+            return [self._row(r) for r in self._db().execute(sql, args).fetchall()]
+
+    def latest_seq(self) -> int:
+        with self._lock:
+            if not self._db_exists():
+                return 0
+            r = self._db().execute("SELECT MAX(seq) FROM events").fetchone()
+            return int(r[0] or 0)
+
+    # ------------------------------------------------------------------ profiles
+    def upsert_profile(self, pubkey: str, name: str, about: str, updated_at: int) -> bool:
+        """Insert or replace when updated_at is newer. -> True when stored."""
+        with self._lock:
+            db = self._db()
+            with db:
+                cur = db.execute(
+                    "INSERT INTO profiles (pubkey, name, about, updated_at) VALUES (?,?,?,?) "
+                    "ON CONFLICT(pubkey) DO UPDATE SET name=excluded.name, about=excluded.about, "
+                    "updated_at=excluded.updated_at WHERE excluded.updated_at > profiles.updated_at",
+                    (pubkey, name or "", about or "", int(updated_at)))
+            return cur.rowcount == 1
+
+    def get_profiles(self, pubkeys=None) -> dict:
+        with self._lock:
+            if not self._db_exists():
+                return {}
+            db = self._db()
+            if pubkeys is None:
+                rows = db.execute("SELECT * FROM profiles").fetchall()
+            else:
+                keys = list(dict.fromkeys(pubkeys))
+                rows = []
+                for i in range(0, len(keys), 500):
+                    chunk = keys[i:i + 500]
+                    rows += db.execute(f"SELECT * FROM profiles WHERE pubkey IN ({','.join('?' * len(chunk))})",
+                                       chunk).fetchall()
+            return {r["pubkey"]: {"name": r["name"], "about": r["about"], "updated_at": r["updated_at"]} for r in rows}
+
+    # ------------------------------------------------------------------ local contacts (never published)
+    def upsert_contact(self, pubkey: str, nickname: str, note: str = "", updated_at: int | None = None) -> dict:
+        """Save a local nickname (1..64 characters, no control characters) and note (up to 256) for a public key."""
+        if not is_hex64(pubkey):
+            raise ValueError("pubkey must be 64 lowercase hex characters")
+        if not isinstance(nickname, str) or not isinstance(note, str):
+            raise ValueError("nickname and note must be text")
+        nickname = nickname.strip()
+        if not 1 <= len(nickname) <= MAX_NICKNAME or _CONTROL.search(nickname):
+            raise ValueError(f"nickname must be 1 to {MAX_NICKNAME} characters without control characters")
+        note = _CONTROL.sub("", note).strip()
+        if len(note) > MAX_NOTE:
+            raise ValueError(f"note up to {MAX_NOTE} characters")
+        ts = int(time.time()) if updated_at is None else int(updated_at)
+        with self._lock:
+            db = self._db()
+            with db:
+                db.execute("INSERT INTO contacts (pubkey, nickname, note, updated_at) VALUES (?,?,?,?) "
+                           "ON CONFLICT(pubkey) DO UPDATE SET nickname=excluded.nickname, note=excluded.note, "
+                           "updated_at=excluded.updated_at", (pubkey, nickname, note, ts))
+        return {"pubkey": pubkey, "nickname": nickname, "note": note, "updated_at": ts}
+
+    def delete_contact(self, pubkey: str) -> bool:
+        with self._lock:
+            if not self._db_exists():
+                return False
+            db = self._db()
+            with db:
+                cur = db.execute("DELETE FROM contacts WHERE pubkey=?", (pubkey,))
+            return cur.rowcount > 0
+
+    def list_contacts(self) -> list[dict]:
+        with self._lock:
+            if not self._db_exists():
+                return []
+            rows = self._db().execute("SELECT * FROM contacts ORDER BY LOWER(nickname), pubkey").fetchall()
+            return [{"pubkey": r["pubkey"], "nickname": r["nickname"], "note": r["note"], "updated_at": r["updated_at"]}
+                    for r in rows]
+
+    def get_contacts(self, pubkeys=None) -> dict:
+        """pubkey -> {nickname, note, updated_at} (every contact, or those of the given keys)."""
+        with self._lock:
+            if not self._db_exists():
+                return {}
+            db = self._db()
+            if pubkeys is None:
+                rows = db.execute("SELECT * FROM contacts").fetchall()
+            else:
+                keys = list(dict.fromkeys(pubkeys))
+                rows = []
+                for i in range(0, len(keys), 500):
+                    chunk = keys[i:i + 500]
+                    rows += db.execute(f"SELECT * FROM contacts WHERE pubkey IN ({','.join('?' * len(chunk))})",
+                                       chunk).fetchall()
+            return {r["pubkey"]: {"nickname": r["nickname"], "note": r["note"], "updated_at": r["updated_at"]}
+                    for r in rows}
+
+    # ------------------------------------------------------------------ local search and export
+    @staticmethod
+    def _scope_sql(scope: str, peer: str) -> tuple[str, list]:
+        if scope in ("room", "dm"):
+            sql, args = " AND scope = ?", [scope]
+        else:
+            sql, args = " AND scope IN ('room', 'dm')", []
+        if peer:
+            sql += " AND peer = ?"
+            args.append(peer)
+        return sql, args
+
+    def search_events(self, query: str, *, scope: str = "all", peer: str = "", limit: int = 100) -> list[dict]:
+        """Messages (kinds 42 and 14, not deleted) whose text, local nickname or profile name contains query
+        (case-insensitive; percent, underscore and backslash match literally), newest first."""
+        limit = max(1, min(int(limit), 500))
+        pat = "%" + str(query).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        sql = ("SELECT * FROM events WHERE deleted = 0 AND kind IN (?, ?) AND (LOWER(content) LIKE ? ESCAPE '\\' "
+               "OR pubkey IN (SELECT pubkey FROM contacts WHERE LOWER(nickname) LIKE ? ESCAPE '\\' "
+               "UNION SELECT pubkey FROM profiles WHERE LOWER(name) LIKE ? ESCAPE '\\'))")
+        extra, more = self._scope_sql(scope, peer)
+        sql += extra + " ORDER BY created_at DESC, seq DESC LIMIT ?"
+        args = [constants.KIND_CHANNEL_MESSAGE, constants.KIND_DM, pat, pat, pat] + more + [limit]
+        with self._lock:
+            if not self._db_exists():
+                return []
+            return [self._row(r) for r in self._db().execute(sql, args).fetchall()]
+
+    def export_events(self, *, scope: str = "all", peer: str = "", limit: int = 10000) -> list[dict]:
+        """Messages (kinds 42 and 14, not deleted), oldest first."""
+        limit = max(1, min(int(limit), 10000))
+        extra, more = self._scope_sql(scope, peer)
+        sql = "SELECT * FROM events WHERE deleted = 0 AND kind IN (?, ?)" + extra + " ORDER BY created_at ASC, seq ASC LIMIT ?"
+        args = [constants.KIND_CHANNEL_MESSAGE, constants.KIND_DM] + more + [limit]
+        with self._lock:
+            if not self._db_exists():
+                return []
+            return [self._row(r) for r in self._db().execute(sql, args).fetchall()]
+
+    # ------------------------------------------------------------------ relay cursors and acks
+    def get_cursor(self, relay_url: str, sub_name: str) -> int | None:
+        with self._lock:
+            if not self._db_exists():
+                return None
+            r = self._db().execute("SELECT last_ts FROM relay_cursors WHERE relay_url=? AND sub_name=?",
+                                   (relay_url, sub_name)).fetchone()
+            return int(r[0]) if r else None
+
+    def update_cursor(self, relay_url: str, sub_name: str, ts: int, now: int | None = None) -> None:
+        """Move the cursor forward only, never past now."""
+        ts = min(int(ts), int(now if now is not None else time.time()))
+        with self._lock:
+            db = self._db()
+            with db:
+                db.execute("INSERT INTO relay_cursors (relay_url, sub_name, last_ts) VALUES (?,?,?) "
+                           "ON CONFLICT(relay_url, sub_name) DO UPDATE SET last_ts=MAX(last_ts, excluded.last_ts)",
+                           (relay_url, sub_name, ts))
+
+    def record_ack(self, event_id: str, relay_url: str, ok: bool | None, message: str = "") -> None:
+        with self._lock:
+            db = self._db()
+            with db:
+                db.execute("INSERT INTO relay_acks (event_id, relay_url, ok, message, updated_at) VALUES (?,?,?,?,?) "
+                           "ON CONFLICT(event_id, relay_url) DO UPDATE SET ok=excluded.ok, message=excluded.message, "
+                           "updated_at=excluded.updated_at",
+                           (event_id, relay_url, None if ok is None else int(bool(ok)), str(message or "")[:512],
+                            int(time.time())))
+
+    def get_acks(self, event_id: str) -> dict:
+        with self._lock:
+            if not self._db_exists():
+                return {}
+            rows = self._db().execute("SELECT * FROM relay_acks WHERE event_id=?", (event_id,)).fetchall()
+            return {r["relay_url"]: {"ok": None if r["ok"] is None else bool(r["ok"]), "message": r["message"],
+                                     "updated_at": r["updated_at"]} for r in rows}
+
+    # ------------------------------------------------------------------ mutes and meta
+    def set_mute(self, source: str, target_type: str, target: str, reason: str = "") -> None:
+        with self._lock:
+            db = self._db()
+            with db:
+                db.execute("INSERT INTO mutes (source, target_type, target, reason, updated_at) VALUES (?,?,?,?,?) "
+                           "ON CONFLICT(source, target_type, target) DO UPDATE SET reason=excluded.reason, "
+                           "updated_at=excluded.updated_at", (source, target_type, target, reason or "", int(time.time())))
+
+    def remove_mute(self, source: str, target_type: str, target: str) -> None:
+        with self._lock:
+            db = self._db()
+            with db:
+                db.execute("DELETE FROM mutes WHERE source=? AND target_type=? AND target=?",
+                           (source, target_type, target))
+
+    def list_mutes(self, source: str | None = None) -> list[dict]:
+        with self._lock:
+            if not self._db_exists():
+                return []
+            db = self._db()
+            if source is None:
+                rows = db.execute("SELECT * FROM mutes ORDER BY source, target_type, target").fetchall()
+            else:
+                rows = db.execute("SELECT * FROM mutes WHERE source=? ORDER BY target_type, target",
+                                  (source,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_meta(self, key: str, default=None):
+        with self._lock:
+            if not self._db_exists():
+                return default
+            r = self._db().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            return r[0] if r else default
+
+    def set_meta(self, key: str, value) -> None:
+        with self._lock:
+            db = self._db()
+            with db:
+                db.execute("INSERT INTO meta (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (key, None if value is None else str(value)))
+
+    def delete_room_history(self, room_id: str, sub_name: str, read_key: str) -> int:
+        """Forget one room: its rows, its relay cursors and its read mark. -> rows deleted."""
+        with self._lock:
+            if not self._db_exists():
+                return 0
+            db = self._db()
+            with db:
+                n = db.execute("DELETE FROM events WHERE scope='room' AND peer=?", (room_id,)).rowcount
+                db.execute("DELETE FROM relay_cursors WHERE sub_name=?", (sub_name,))
+                db.execute("DELETE FROM meta WHERE key=?", (read_key,))
+            return n
+
+    def purge_legacy_moderation(self) -> None:
+        """Drop what earlier versions kept from a moderator (mute sources other than the owner's, list timestamps)."""
+        with self._lock:
+            if not self._db_exists():
+                return
+            db = self._db()
+            with db:
+                db.execute("DELETE FROM mutes WHERE source != 'self'")
+                db.execute("DELETE FROM meta WHERE key LIKE 'mute_list_ts:%'")
+
+    def set_own_profile_name(self, pubkey: str, name: str) -> None:
+        """The owner's display name (local; it travels inside each message): always newer than the stored one."""
+        with self._lock:
+            db = self._db()
+            r = db.execute("SELECT updated_at FROM profiles WHERE pubkey=?", (pubkey,)).fetchone()
+            ts = max(int(time.time()), (int(r[0]) + 1) if r else 0)
+            with db:
+                db.execute("INSERT INTO profiles (pubkey, name, about, updated_at) VALUES (?,?,'',?) "
+                           "ON CONFLICT(pubkey) DO UPDATE SET name=excluded.name, about='', "
+                           "updated_at=excluded.updated_at", (pubkey, name or "", ts))
+
+    # ------------------------------------------------------------------ retention
+    def db_used_bytes(self) -> int:
+        """Bytes of the database in use (pages minus free pages)."""
+        with self._lock:
+            if not self._db_exists():
+                return 0
+            db = self._db()
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            pages = db.execute("PRAGMA page_count").fetchone()[0]
+            free = db.execute("PRAGMA freelist_count").fetchone()[0]
+            return int((pages - free) * page_size)
+
+    def enforce_retention(self, *, room: int | None = None, dm_per_thread: int | None = None,
+                          dm_threads: int | None = None, profiles: int | None = None,
+                          soft_cap_bytes: int | None = None) -> dict:
+        """Trim the store to the caps (defaults: this store's retention settings). -> rows deleted per cap."""
+        caps = dict(self.retention)
+        for k, v in (("room", room), ("dm_per_thread", dm_per_thread), ("dm_threads", dm_threads),
+                     ("profiles", profiles), ("soft_cap_bytes", soft_cap_bytes)):
+            if v is not None:
+                caps[k] = v
+        with self._lock:
+            self._db()
+            return self._enforce_retention_locked(caps)
+
+    def _enforce_retention_locked(self, caps: dict) -> dict:
+        db = self._conn
+        out = {"room": 0, "deletion": 0, "dm_threads": 0, "dm_per_thread": 0, "profiles": 0, "soft_cap": 0}
+        with db:
+            keep = max(0, int(caps["room"]))
+            for (peer,) in db.execute("SELECT peer FROM events WHERE scope='room' GROUP BY peer HAVING COUNT(*) > ?",
+                                      (keep,)).fetchall():       # the cap holds per room
+                out["room"] += db.execute(
+                    "DELETE FROM events WHERE scope='room' AND peer=? AND seq NOT IN (SELECT seq FROM events "
+                    "WHERE scope='room' AND peer=? ORDER BY created_at DESC, seq DESC LIMIT ?)",
+                    (peer, peer, keep)).rowcount
+            out["deletion"] = db.execute(           # deletions not matching a stored message share one room cap
+                "DELETE FROM events WHERE scope='deletion' AND seq NOT IN (SELECT seq FROM events "
+                "WHERE scope='deletion' ORDER BY created_at DESC, seq DESC LIMIT ?)", (keep,)).rowcount
+            out["dm_threads"] = db.execute(
+                "DELETE FROM events WHERE scope='dm' AND peer NOT IN (SELECT peer FROM events WHERE scope='dm' "
+                "GROUP BY peer ORDER BY MAX(created_at) DESC LIMIT ?)", (max(0, int(caps["dm_threads"])),)).rowcount
+            per = max(0, int(caps["dm_per_thread"]))
+            for (peer,) in db.execute("SELECT peer FROM events WHERE scope='dm' GROUP BY peer HAVING COUNT(*) > ?",
+                                      (per,)).fetchall():
+                out["dm_per_thread"] += db.execute(
+                    "DELETE FROM events WHERE scope='dm' AND peer=? AND seq NOT IN (SELECT seq FROM events "
+                    "WHERE scope='dm' AND peer=? ORDER BY created_at DESC, seq DESC LIMIT ?)", (peer, peer, per)).rowcount
+            out["profiles"] = db.execute(
+                "DELETE FROM profiles WHERE pubkey NOT IN (SELECT pubkey FROM profiles ORDER BY updated_at DESC "
+                "LIMIT ?)", (max(0, int(caps["profiles"])),)).rowcount
+        cap = int(caps.get("soft_cap_bytes") or 0)
+        if cap > 0:
+            while True:
+                page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                used = (db.execute("PRAGMA page_count").fetchone()[0]
+                        - db.execute("PRAGMA freelist_count").fetchone()[0]) * page_size
+                if used <= cap:
+                    break
+                total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                if total == 0:
+                    break
+                chunk = max(1, total // 10)
+                with db:
+                    out["soft_cap"] += db.execute(
+                        "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY created_at, seq LIMIT ?)",
+                        (chunk,)).rowcount
+                    db.execute("DELETE FROM relay_acks WHERE event_id NOT IN (SELECT id FROM events)")
+        return out
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
